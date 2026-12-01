@@ -1,0 +1,20 @@
+.tc-dialog { width: min(560px, calc(100vw - 32px)); }
+.tc-fields { display: grid; gap: var(--pui-space-4); }
+.tc-images { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--pui-space-2); }
+.tc-images:empty { display: none; }
+.tc-image { position: relative; min-width: 0; }
+.tc-image img { display: block; width: 100%; height: 104px; object-fit: contain; background: var(--pui-color-workspace); border: 1px solid var(--pui-color-border); border-radius: var(--pui-radius-control); }
+.tc-image .pui-icon-button { position: absolute; top: 0; right: 0; background: var(--pui-color-surface); }
+.tc-fields [type=file] { white-space: normal; }
+
+.tc-dialog form { display: flex; flex-direction: column; max-height: calc(100dvh - 32px); }
+.tc-dialog .pui-dialog__header, .tc-dialog .pui-dialog__actions { flex-shrink: 0; }
+.tc-fields { overflow-y: auto; min-height: 0; }
+.tc-upload-heading { display: flex; align-items: center; justify-content: space-between; }
+.tc-dropzone { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--pui-space-2); min-height: 140px; padding: var(--pui-space-4); border: 1px dashed var(--pui-color-border); border-radius: var(--pui-radius-control); background: var(--pui-color-workspace); color: var(--pui-color-text); font: inherit; font-size: var(--pui-font-body-large); cursor: pointer; transition: background-color var(--pui-motion-fast), border-color var(--pui-motion-fast); }
+.tc-dropzone svg { color: var(--pui-color-muted); }
+.tc-dropzone:hover, .tc-dropzone.is-dragging { border-color: var(--pui-color-primary); background: var(--pui-color-surface); }
+.tc-dropzone.is-dragging { outline: 2px solid var(--pui-color-primary); outline-offset: -2px; }
+.tc-dropzone:focus-visible { outline: 2px solid var(--pui-color-primary); outline-offset: 2px; }
+.tc-image-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: var(--pui-space-1); font-size: var(--pui-font-caption); color: var(--pui-color-muted); }
+@media (prefers-reduced-motion: reduce) { .tc-dropzone { transition: none; } }

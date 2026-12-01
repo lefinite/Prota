@@ -99,6 +99,7 @@
           if (!a || typeof a!=='object' || Array.isArray(a) || !['selector','tag','text','page','src'].every(k=>typeof a[k]==='string') || !a.selector || a.selector.length>1024 || a.tag.length>40 || a.text.length>256 || a.page.length>2048 || !full(/^boards\/[a-zA-Z0-9_-]+\/index\.html$/,a.src)) throw Error('控件连接点无效');
         }
         if (edge.manualRoute != null && (!Array.isArray(edge.manualRoute) || edge.manualRoute.length < 2 || edge.manualRoute.length > 256 || edge.manualRoute.some((p,i,points)=>!p || !number(p.x,-1e7,1e7) || !number(p.y,-1e7,1e7) || (i>0 && p.x!==points[i-1].x && p.y!==points[i-1].y)))) throw Error('连线折点无效');
+        if ('strokeWidth' in edge && !number(edge.strokeWidth, 0.5, 10)) throw Error('连线宽度无效');
         if ('fontSize' in edge && !number(edge.fontSize, 8, 64)) throw Error('连线字号无效');
         edges.add(edge.id);
       }

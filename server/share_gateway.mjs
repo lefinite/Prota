@@ -3,6 +3,7 @@ import { renderShareGate } from './share_gate_page.mjs';
 import { createHash, createHmac, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import { createReadStream, readFileSync, statSync } from 'node:fs';
+import { pipeline } from 'node:stream/promises';
 import { resolve, extname, dirname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 const derive = promisify(scrypt);
@@ -125,7 +126,11 @@ export function createShareHandler(manifest, contentRoot, { now = Date.now, secu
         res.setHeader('Content-Length', stat.size);
         if (extname(file) === '.zip') res.setHeader('Content-Disposition', 'attachment');
         if (req.method === 'HEAD') return res.end();
-        createReadStream(file).on('error', () => res.destroy()).pipe(res);
+        try {
+            await pipeline(createReadStream(file), res);
+        } catch {
+            res.destroy();
+        }
     };
 }
 let deployedHandler;

@@ -51,12 +51,11 @@ def _verify_share(domain, root):
     snapshot = Path(root) / 'data/published-static'
     policies = json.loads((snapshot / '.share-access.json').read_text())
     files = sorted((snapshot / 'shares').glob('*-static.html'))
-    if not files:
-        return  # An empty publication is valid after withdrawing the last share.
-    file = files[0]
-    policy = policies[file.name]
+    file = files[0] if files else Path('__prota_cleanup_probe__-static.html')
+    policy = policies[file.name] if files else {}
     expiry = policy.get('expiresAt')
-    expected = 410 if expiry is not None and expiry <= time.time() * 1000 else (401 if policy.get('passwordHash') else 200)
+    expected = (410 if expiry is not None and expiry <= time.time() * 1000 else
+                (401 if policy.get('passwordHash') else 200)) if files else 404
     env = deployment_environment()
     proxies = {p: env[p + '_proxy'] for p in ['http', 'https'] if env.get(p + '_proxy')}
     opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
@@ -76,6 +75,8 @@ def cleanup_after_publish(config, deployment_url, root):
     from server.deployer import read_vercel_auth, vercel_api
     project_id, team = config['projectId'], config['orgId']
     token, _ = read_vercel_auth()
+    pending = Path(root) / 'data/share-retention-pending.json'
+    purge = pending.is_file() and json.loads(pending.read_text()) == config
 
     def api(path, method='GET'):
         return vercel_api(path, token, team, method=method, timeout=5)
@@ -114,7 +115,7 @@ def cleanup_after_publish(config, deployment_url, root):
     # Keep newer publications, previews and in-flight builds; this task owns only older production history.
     older = [d for d in deployments if d['created'] < created and d.get('target') == 'production']
     ready = sorted((d for d in older if d.get('state') == 'READY'), key=lambda d: d['created'], reverse=True)
-    protected.update([current_id, *(d['uid'] for d in ready[:2])])
+    protected.update([current_id, *(d['uid'] for d in ready[:0 if purge else 2])])
     deleted = []
     for item in older:
         if item.get('state') not in {'READY', 'ERROR', 'CANCELED'} or item['uid'] in protected:
@@ -131,6 +132,8 @@ def cleanup_after_publish(config, deployment_url, root):
             continue
         api(path, method='DELETE')
         deleted.append(item['uid'])
+    if purge:
+        pending.unlink(missing_ok=True)
     return deleted
 
 
@@ -141,7 +144,8 @@ def schedule_cleanup(config, deployment_url, root):
     config = dict(config)
 
     def run():
-        with _cleanup_lock:
+        from server.deployer import _publish_lock
+        with _cleanup_lock, _publish_lock:
             try:
                 deleted = cleanup_after_publish(config, deployment_url, root)
                 logger.info('分享历史部署自动清理完成，删除 %d 条。', len(deleted))

@@ -5,6 +5,8 @@ import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { scryptSync } from 'node:crypto';
+import { Writable } from 'node:stream';
+import { finished } from 'node:stream/promises';
 import { createShareHandler } from '../server/share_gateway.mjs';
 
 async function fixture(t) {
@@ -70,6 +72,28 @@ test('password-free links require visiting the share and still enforce expiry', 
     const cookie = page.headers.get('set-cookie');
     assert.match(cookie, /HttpOnly/); assert.match(cookie, /SameSite=Lax/);
     assert.equal((await request('/src/index.html', {headers:{cookie:cookie.split(';')[0]}})).status, 200);
+});
+
+test('handler resolves only after a multi-chunk response finishes writing', async t => {
+    const {root, policy, manifest} = await fixture(t);
+    policy.passwordHash = null;
+    const body = Buffer.alloc(256 * 1024, 0x61);
+    await writeFile(join(root, 'shares/a-static.html'), body);
+    const chunks = [];
+    const response = new Writable({
+        write(chunk, encoding, callback) {
+            chunks.push(chunk);
+            setImmediate(callback);
+        },
+    });
+    response.setHeader = () => {};
+    const completion = finished(response);
+    const handler = createShareHandler(manifest, root, {now: () => 100000000});
+    await handler({url: '/shares/a-static.html', method: 'GET', headers: {}}, response);
+    const completeWhenHandlerResolved = response.writableFinished;
+    await completion;
+    assert.equal(completeWhenHandlerResolved, true);
+    assert.deepEqual(Buffer.concat(chunks), body);
 });
 
 test('forged cookies, cross-origin posts and encoded traversal fail closed', async t => {

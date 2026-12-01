@@ -46,21 +46,133 @@ def migration_backup(directory, original):
         temporary.unlink(missing_ok=True)
 
 
+def canvas_directory(root, params):
+    from server.canvas_transactions import safe_path
+    if not isinstance(params, dict):
+        raise ValueError('页面路径无效')
+    parts = [params.get(key, '') for key in ('projectId', 'pageId', 'version')]
+    if not all(isinstance(part, str) and re.fullmatch(r'[a-zA-Z0-9_-]+', part) for part in parts) or not re.fullmatch(r'v\d+', parts[2]):
+        raise ValueError('页面路径无效')
+    directory = safe_path(root, '/'.join(['src', 'pages', *parts]))
+    if not directory.is_dir():
+        raise ValueError('页面版本不存在')
+    if not safe_path(directory, 'canvas-data.js').is_file():
+        raise ValueError('该页面不是无限画布')
+    return directory
+
+
+def copy_canvas_resources(root, params):
+    """Install independent paste resources before the editor inserts any nodes."""
+    from contextlib import ExitStack
+    import tempfile
+    from server.board_revisions import stable_capture
+    from server.canvas_autosave import read_document
+    from server.canvas_domain import identity
+    from server.canvas_paste_assets import rename_assets, rewrite_asset_links
+    from server.canvas_transactions import Conflict, commit, safe_path
+
+    root = Path(root).resolve()
+    target = canvas_directory(root, params)
+    source = canvas_directory(root, params.get('source'))
+    items = params.get('items')
+    if source == target or not isinstance(items, list) or not 1 <= len(items) <= 1000:
+        raise ValueError('跨画布粘贴来源无效')
+    with LOCK, ExitStack() as locks:
+        for page in sorted({source.parent, target.parent}):
+            locks.enter_context(page_lock(page))
+            recover_transactions(page)
+        source_nodes = {node['id']: node for node in read_document(source)['nodes']}
+        read_document(target)
+        with tempfile.TemporaryDirectory(prefix='prota-canvas-paste-', dir=target.parent / '.board-transactions') as directory:
+            staging = Path(directory)
+            boards, assets = {}, {}
+
+            def add_asset(name, data):
+                if assets.setdefault(name, data) != data:
+                    raise Conflict('复制期间源素材已发生变化，请重试：' + name)
+
+            for item in items:
+                if not isinstance(item, dict) or not identity(item.get('sourceId')):
+                    raise ValueError('复制对象无效')
+                node = source_nodes.get(item['sourceId'])
+                if not node or not node.get('src') or item.get('src') != node['src']:
+                    raise ValueError('源画布上的对象已变化，请重新复制')
+                src = node['src']
+                if node['type'] == 'image' and src.startswith('assets/'):
+                    file = safe_path(source, src)
+                    if not file.is_file():
+                        raise ValueError('源图片文件不存在，无法粘贴：' + src)
+                    add_asset(src, file.read_bytes())
+                    continue
+                target_id = item.get('targetId')
+                if node['type'] != 'board' or not re.fullmatch(r'n_[a-f0-9]{32}', target_id if isinstance(target_id, str) else '') or target_id in boards:
+                    raise ValueError('画板粘贴目标无效')
+                files, _ = stable_capture(source, node, draft=True)
+                if src not in files:
+                    raise ValueError('源画板文件不存在，无法粘贴')
+                prefix = src.removesuffix('index.html')
+                board = staging / target_id
+                boards[target_id] = (board, src)
+                for name, data in files.items():
+                    if name.startswith('assets/'):
+                        add_asset(name, data)
+                        continue
+                    if not name.startswith(prefix):
+                        raise ValueError('画板依赖其目录之外的业务文件，无法独立粘贴：' + name)
+                    file = safe_path(board, name[len(prefix):])
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.write_bytes(data)
+            renamed = rename_assets(target, assets)
+            replacements, expected = [], {}
+            for name, data in assets.items():
+                data = rewrite_asset_links(name, data, renamed)
+                destination = renamed.get(name, name)
+                file = safe_path(target, destination)
+                if file.exists():
+                    if not file.is_file() or file.read_bytes() != data:
+                        raise Conflict('目标素材已发生变化，请重试')
+                    expected[destination] = data
+                    continue
+                prepared = safe_path(staging, destination)
+                prepared.parent.mkdir(parents=True, exist_ok=True)
+                prepared.write_bytes(data)
+                replacements.append((target.name + '/' + destination, prepared))
+            for target_id, (board, entry) in boards.items():
+                if renamed:
+                    prefix = entry.removesuffix('index.html')
+                    for file in board.rglob('*'):
+                        if not file.is_file():
+                            continue
+                        name = prefix + file.relative_to(board).as_posix()
+                        data = file.read_bytes()
+                        updated = rewrite_asset_links(name, data, renamed, entry)
+                        if updated != data:
+                            file.write_bytes(updated)
+                replacements.append((f'{target.name}/boards/{target_id}', board))
+
+            def verify():
+                for name, _ in replacements:
+                    if safe_path(target.parent, name).exists():
+                        raise Conflict('粘贴目标已发生变化，请重试')
+                for name, data in expected.items():
+                    file = safe_path(target, name)
+                    if not file.is_file() or file.read_bytes() != data:
+                        raise Conflict('目标素材已发生变化，请重试')
+
+            if replacements:
+                commit(target.parent, replacements, verify)
+    return {'copied': True, 'assetPaths': renamed}
+
+
 def save_canvas(root, params):
     import copy
     import tempfile
     from server.canvas_domain import feature_enabled, migrate_document
     from server.canvas_transactions import Conflict, commit, fingerprint, safe_path
-    parts = [params.get(key, '') for key in ('projectId', 'pageId', 'version')]
-    if not all(isinstance(part, str) and re.fullmatch(r'[a-zA-Z0-9_-]+', part) for part in parts) or not re.fullmatch(r'v\d+', parts[2]):
-        raise ValueError('页面路径无效')
     root = Path(root).resolve()
-    directory = safe_path(root, '/'.join(['src', 'pages', *parts]))
-    if not directory.is_dir():
-        raise ValueError('页面版本不存在')
+    directory = canvas_directory(root, params)
+    parts = [params[key] for key in ('projectId', 'pageId', 'version')]
     file = safe_path(directory, 'canvas-data.js')
-    if not file.is_file():
-        raise ValueError('该页面不是无限画布')
     state = copy.deepcopy(validate_state(params.get('state')))
     with LOCK, page_lock(directory.parent):
         try:

@@ -11,7 +11,8 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&family=Outfit:wght@400;600&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="ui/tokens.css?v=1">
     <link rel="stylesheet" href="ui/components.css?v=1">
-    <link rel="stylesheet" href="modules/settings/settings.css?v=20261027">
+    <link rel="stylesheet" href="modules/template-create/styles.css?v=1">
+    <link rel="stylesheet" href="modules/settings/settings.css?v=20261119">
     <link rel="stylesheet" href="shell.css?v=20261105-session-folders">
     <link rel="stylesheet" href="agent/model-library.css?v=20261103-redesign">
     <link rel="stylesheet" href="modules/prd/prd.css?v=20261104-page-search">
@@ -72,7 +73,7 @@
                     </div>
                 </button>
                 <div class="sidebar-agent-controls">
-                    <button id="agentNewSessionBtn" class="agent-icon-btn agent-session-sidebar__new agent-header-new-session" type="button" title="新增会话">
+                    <button id="agentNewSessionBtn" class="agent-icon-btn agent-session-sidebar__new agent-header-new-session" type="button" title="新增会话" aria-label="新增会话">
                         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                             <path d="M12 5v14"></path>
                             <path d="M5 12h14"></path>
@@ -319,6 +320,7 @@
             <section class="home-view" id="templatesHomeView" aria-label="模板库" hidden>
                 <div class="home-view__toolbar">
                     <div class="home-view__actions home-view__actions--wide">
+                        <button type="button" class="pui-button pui-button--primary" id="createTemplateBtn">创建模板</button>
                         <div class="template-device-switch" id="templateDeviceFilter" role="tablist" aria-label="模板端类型">
                             <button type="button" class="template-device-switch__tab is-active" data-template-device="mobile" role="tab" aria-selected="true">
                                 <span>移动端</span><small id="mobileTemplateCount">0</small>
@@ -694,7 +696,6 @@
                         <details class="provider-advanced">
                             <summary>
                                 <span>高级设置</span>
-                                <small>名称、接口协议、Agent Options</small>
                             </summary>
                             <div class="provider-advanced__body">
                                 <label class="agent-field">
@@ -703,11 +704,12 @@
                                 </label>
                                 <label class="agent-field">
                                     <span>接口协议</span>
-                                    <input id="agentApiTypeInput" type="text" list="agentApiTypeOptions" placeholder="anthropic-messages">
-                                    <datalist id="agentApiTypeOptions">
+                                    <select id="agentApiTypeInput">
+                                        <option value="openai-completions">OpenAI Chat Completions</option>
+                                        <option value="openai-responses">OpenAI Responses</option>
                                         <option value="anthropic-messages">Anthropic Messages</option>
-                                        <option value="openai-completions">OpenAI Compatible</option>
-                                    </datalist>
+                                        <option value="google-generative-ai">Gemini API</option>
+                                    </select>
                                 </label>
                                 <label class="agent-field agent-field--sdk-options">
                                     <span>Agent Options JSON</span>

@@ -8,7 +8,7 @@ const method = source.slice(source.indexOf('    async upgradeCanvasEditorIfNeede
 // After an upgrade the shell probes the scripts the installed entry loads; use the real template entry.
 const installedEntry = readFileSync(new URL('../src/templates/infinite-canvas/index.html', import.meta.url), 'utf8');
 
-async function checkUpgrade({ canvasScript = false, state, editor, force = false, draft = null, healthy = false, connectionVersion = 20, missing = [], notInstalled = [], legacyEntry = false, agentActive = false, previewBusy = false, upgradeResponse = { runtimeVersion: 63 } } = {}) {
+async function checkUpgrade({ canvasScript = false, state, editor, force = false, draft = null, healthy = false, connectionVersion = 22, missing = [], notInstalled = [], legacyEntry = false, agentActive = false, previewBusy = false, upgradeResponse = { runtimeVersion: 66 } } = {}) {
     const requests = [];
     const probes = [];
     const errors = [];
@@ -75,23 +75,23 @@ test('canvas repairs preserve dirty editor state and pending recovery drafts', a
 });
 
 test('existing healthy canvases upgrade to the shared inspector runtime, while current editors stay loaded', async () => {
-    for (const runtimeVersion of [19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63]) {
+    for (const runtimeVersion of [19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66]) {
         const result = await checkUpgrade({ healthy: true, state: { nodes: [] }, editor: { runtimeVersion, colorControlVersion: 2, previewSyncVersion: 2, isDirty: () => false } });
-        assert.equal(result.requests.length, runtimeVersion < 63 ? 1 : 0);
-        assert.equal(result.reloads, runtimeVersion < 63 ? 1 : 0);
+        assert.equal(result.requests.length, runtimeVersion < 66 ? 1 : 0);
+        assert.equal(result.reloads, runtimeVersion < 66 ? 1 : 0);
         assert.deepEqual(result.errors, []);
     }
 });
 
 test('a current runtime with the previous connection editor receives the interaction upgrade', async () => {
-    const result = await checkUpgrade({ healthy: true, connectionVersion: 19, state: { nodes: [] }, editor: { runtimeVersion: 63, colorControlVersion: 2, previewSyncVersion: 2, isDirty: () => false } });
+    const result = await checkUpgrade({ healthy: true, connectionVersion: 21, state: { nodes: [] }, editor: { runtimeVersion: 66, colorControlVersion: 2, previewSyncVersion: 2, isDirty: () => false } });
     assert.equal(result.requests.length, 1);
     assert.equal(result.reloads, 1);
 });
 
 test('a canvas missing the flowchart quick-create resources is repaired even at the current version', async () => {
     for (const missing of [['CanvasFlowShapes'], ['CanvasFlowQuickCreate']]) {
-        const result = await checkUpgrade({ healthy: true, missing, state: { nodes: [] }, editor: { runtimeVersion: 63, colorControlVersion: 2, previewSyncVersion: 2, isDirty: () => false } });
+        const result = await checkUpgrade({ healthy: true, missing, state: { nodes: [] }, editor: { runtimeVersion: 66, colorControlVersion: 2, previewSyncVersion: 2, isDirty: () => false } });
         assert.equal(result.requests.length, 1, missing[0]);
         assert.equal(result.reloads, 1, missing[0]);
     }
@@ -116,12 +116,12 @@ test('a stale local service that skips new runtime files asks for a restart inst
 });
 
 test('a mislabeled runtime without round color controls still upgrades', async () => {
- const result=await checkUpgrade({healthy:true,state:{nodes:[]},editor:{runtimeVersion:63,previewSyncVersion:2,isDirty:()=>false}});
+ const result=await checkUpgrade({healthy:true,state:{nodes:[]},editor:{runtimeVersion:66,previewSyncVersion:2,isDirty:()=>false}});
  assert.equal(result.requests.length,1);assert.equal(result.reloads,1);
 });
 
 test('old color controls upgrade even when the runtime version is current', async () => {
- const result=await checkUpgrade({healthy:true,state:{nodes:[]},editor:{runtimeVersion:63,colorControlVersion:1,previewSyncVersion:2,isDirty:()=>false}});
+ const result=await checkUpgrade({healthy:true,state:{nodes:[]},editor:{runtimeVersion:66,colorControlVersion:1,previewSyncVersion:2,isDirty:()=>false}});
  assert.equal(result.requests.length,1);assert.equal(result.reloads,1);
 });
 
@@ -135,7 +135,7 @@ test('shared editors use current resources without per-page version checks or fi
 });
 
 test('a virtual legacy entry migrates once when safe and defers during Agent/preview work', async () => {
- const options={healthy:true,legacyEntry:true,state:{nodes:[]},editor:{shellFormat:'shared-v1',runtimeVersion:63,colorControlVersion:2,previewSyncVersion:2,isDirty:()=>false},upgradeResponse:{runtimeVersion:63,shellFormat:'shared-v1'}};
+ const options={healthy:true,legacyEntry:true,state:{nodes:[]},editor:{shellFormat:'shared-v1',runtimeVersion:66,colorControlVersion:2,previewSyncVersion:2,isDirty:()=>false},upgradeResponse:{runtimeVersion:66,shellFormat:'shared-v1'}};
  const result=await checkUpgrade(options);assert.equal(result.requests.length,1);assert.equal(result.reloads,1);
  for(const busy of [{agentActive:true},{previewBusy:true},{draft:{state:{nodes:[{id:'unsaved'}]}}}]){
   const blocked=await checkUpgrade({...options,...busy});assert.equal(blocked.requests.length,0);assert.equal(blocked.reloads,0);

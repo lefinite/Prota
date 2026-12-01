@@ -21,9 +21,9 @@ APP_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_DIR = Path(os.environ.get('READIFY_CONFIG_DIR', str(Path.home() / '.config' / 'prota'))).expanduser()
 CONFIG_PATH = CONFIG_DIR / 'workspace.json'
 LOCK_PATH = CONFIG_DIR / 'workspace.lock'
-ASSET_PATHS = ('src/pages', 'assets', 'shares', 'data/projects.json', 'data/settings.json',
+ASSET_PATHS = ('src/pages', 'src/template-library', 'assets', 'shares', 'data/projects.json', 'data/settings.json',
                'data/agent-sessions', 'data/agent-uploads', 'data/agent-checkpoints', 'data/active-prd-context.json',
-               'data/share-archive', 'data/published-static', 'data/share-management.json',
+               'data/share-archive', 'data/published-static', 'data/share-management.json', 'data/share-retention-pending.json',
                'data/share-access.json', 'data/share-passwords.json', 'data/share-mcp-tokens.json', 'data/share-mcp-drafts',
                'data/user-edits.sqlite3', 'data/user-edit-assets')
 _job = None
@@ -146,22 +146,48 @@ def write_metadata_snapshot(root, data):
     destination.write_text('// Prota workspace metadata snapshot; application code stays in the installation.\nconst defaultData = ' + payload + ';\nif (typeof window !== "undefined") window.__PROTA_WORKSPACE_DATA__ = defaultData;\n', encoding='utf-8')
 
 
+MAC_DIRECTORY_PICKER = """
+ObjC.import('AppKit');
+const app = $.NSApplication.sharedApplication;
+app.setActivationPolicy($.NSApplicationActivationPolicyRegular);
+const panel = $.NSOpenPanel.openPanel;
+panel.message = '选择 Prota 项目存放位置';
+panel.prompt = '选择';
+panel.canChooseFiles = false;
+panel.canChooseDirectories = true;
+panel.canCreateDirectories = true;
+panel.allowsMultipleSelection = false;
+app.activateIgnoringOtherApps(true);
+if (panel.runModal === $.NSModalResponseOK) ObjC.unwrap(panel.URL.path);
+"""
+_picker_lock = threading.Lock()
+
+
 def native_directory():
-    if sys.platform == 'darwin':
-        result = subprocess.run(['osascript', '-e', 'POSIX path of (choose folder with prompt "选择 Prota 项目存放位置")'], capture_output=True, text=True)
-    elif sys.platform == 'win32':
-        result = subprocess.run(['powershell', '-NoProfile', '-STA', '-Command',
-            'Add-Type -AssemblyName System.Windows.Forms; $picker=New-Object System.Windows.Forms.FolderBrowserDialog; if($picker.ShowDialog() -eq "OK"){$picker.SelectedPath}'], capture_output=True, text=True, creationflags=subprocess.CREATE_NO_WINDOW)
-    else:
-        try:
-            result = subprocess.run(['zenity', '--file-selection', '--directory', '--title=选择 Prota 项目存放位置'], capture_output=True, text=True)
-        except FileNotFoundError:
-            raise ValueError('此环境没有系统文件夹选择器，请输入这台电脑上的文件夹完整路径。')
+    if not _picker_lock.acquire(blocking=False):
+        raise ValueError('文件夹选择器已打开。')
+    try:
+        options = {'capture_output': True, 'encoding': 'utf-8', 'timeout': 120}
+        if sys.platform == 'darwin':
+            # Open the panel in this process, without Apple Events to another app.
+            result = subprocess.run(['/usr/bin/osascript', '-l', 'JavaScript', '-e', MAC_DIRECTORY_PICKER], **options)
+        elif sys.platform == 'win32':
+            result = subprocess.run(['powershell', '-NoProfile', '-STA', '-Command',
+                '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $picker=New-Object System.Windows.Forms.FolderBrowserDialog; if($picker.ShowDialog() -eq "OK"){$picker.SelectedPath}'], creationflags=subprocess.CREATE_NO_WINDOW, **options)
+        else:
+            result = subprocess.run(['zenity', '--file-selection', '--directory', '--title=选择 Prota 项目存放位置'], **options)
+    except FileNotFoundError:
+        raise ValueError('此环境没有系统文件夹选择器，请输入文件夹完整路径。') from None
+    except subprocess.TimeoutExpired:
+        raise ValueError('文件夹选择超时，请重试或输入完整路径。') from None
+    finally:
+        _picker_lock.release()
     if result.returncode != 0:
-        if '-128' in result.stderr or result.returncode == 1:
+        if sys.platform not in {'darwin', 'win32'} and result.returncode == 1 and not result.stderr.strip():
             return None
+        print(f'Workspace folder picker failed ({result.returncode}): {result.stderr.strip()}', file=sys.stderr)
         raise ValueError('无法打开系统文件夹选择器，请输入文件夹完整路径。')
-    return result.stdout.strip() or None
+    return result.stdout.removesuffix('\n') or None
 
 
 def check_target(value, mode, source):
@@ -209,6 +235,8 @@ def asset_files(source):
 
 
 def plan(value, mode):
+    if os.environ.get('READIFY_WORKSPACE'):
+        raise ValueError('当前存储位置由 READIFY_WORKSPACE 指定。请移除该环境变量并重启 Prota，再从设置更改位置。')
     # Changing location never copies current assets. Reuse a valid workspace,
     # or initialize a blank one; let the normal target checks reject conflicts.
     if mode == 'switch':
@@ -297,7 +325,7 @@ def _run(job):
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     if relative.as_posix() == 'data/user-edits.sqlite3':
                         import sqlite3
-                        with closing(sqlite3.connect(f'file:{file}?mode=ro', uri=True)) as source_db, closing(sqlite3.connect(destination)) as target_db:
+                        with closing(sqlite3.connect(f'{file.as_uri()}?mode=ro', uri=True)) as source_db, closing(sqlite3.connect(destination)) as target_db:
                             source_db.backup(target_db)
                         destination.chmod(0o600)
                     else:
@@ -307,7 +335,7 @@ def _run(job):
                 for index, (file, relative, _) in enumerate(files):
                     if relative.as_posix() == 'data/user-edits.sqlite3':
                         import sqlite3
-                        with closing(sqlite3.connect(f'file:{file}?mode=ro', uri=True)) as source_db, closing(sqlite3.connect(stage / relative)) as target_db:
+                        with closing(sqlite3.connect(f'{file.as_uri()}?mode=ro', uri=True)) as source_db, closing(sqlite3.connect(stage / relative)) as target_db:
                             if list(source_db.iterdump()) != list(target_db.iterdump()) or target_db.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
                                 raise ValueError('人工修改账本复制校验失败')
                     elif digest(file) != digest(stage / relative):

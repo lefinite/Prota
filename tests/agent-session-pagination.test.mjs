@@ -114,3 +114,16 @@ test('search supersedes older responses and starts its own first page', async ()
     await shell.loadAgentSessions();
     assert.equal(shell.agentSessionsList.length, 30, 'changing search resets the range');
 });
+
+test('an older list refresh cannot hide a newly created current session', async () => {
+    const { shell } = fixture();
+    const gate = deferred();
+    const original = shell.agentApi.listSessions;
+    shell.agentApi.listSessions = async options => { const result = await original(options); await gate.promise; return result; };
+    const refresh = shell.loadAgentSessions();
+    shell.agentSessionId = 'new-current';
+    shell.agentSessionsList = [{ id: 'new-current', title: '新会话', hasHistory: false }];
+    gate.resolve();
+    await refresh;
+    assert.ok(shell.agentSessionsList.some(session => session.id === 'new-current'));
+});

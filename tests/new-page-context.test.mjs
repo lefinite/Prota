@@ -10,7 +10,9 @@ test('新建页面内部指令与用户可见消息分离', () => {
     assert.match(shellSource, /message: finalMessage,\s+internalInstructions,/);
     assert.doesNotMatch(shellSource, /finalMessage = finalMessage\s*\? `\$\{newPageStylePrompt\}/);
     assert.match(serverSource, /buildActionPrompt\(session, descriptor, internalInstructions = ''\)/);
-    assert.match(serverSource, /runSessionTask\(session, descriptor, \{ internalInstructions = '' \} = \{\}\)/);
+    assert.match(serverSource, /return await runProtectedSessionTask\(session, descriptor, options\);/);
+    assert.match(serverSource, /runProtectedSessionTask\(session, descriptor, \{ internalInstructions = '' \} = \{\}\)/);
+    assert.match(serverSource, /await buildActionPrompt\(session, descriptor, internalInstructions\)/);
     assert.match(shellSource, /stripLegacyNewPageExecutionPrompt\(descriptor\.message\)/);
 });
 

@@ -77,6 +77,11 @@ test('real Pi: Magpie follow/pinned, tool loop, pending latest, restart, removal
     const view = () => api(base + '/model-binding');
     const choose = async (policy, pinnedModelId) => api(base + '/model-binding', { kind: 'magpie', policy, pinnedModelId, expectedRevision: (await view()).bindingRevision });
     const initial = await view(); assert.equal(initial.effectiveModel.modelId, 'fixture/a');
+    const pinned = await api('/api/agent/session', { sessionScope: 'global', providerConfig: {
+        provider: 'integration:magpie', adapter: 'magpie', pinnedModelId: 'fixture/b'
+    } });
+    assert.equal(pinned.providerBinding.policy, 'pinned');
+    assert.equal(pinned.effectiveModel.modelId, 'fixture/b');
     // No direct provider or descriptor can replace Magpie's model/key/base URL.
     const running = api(base + '/sdk/prompt', { prompt: 'Update and read the prototype', providerConfig: { model: 'evil', baseURL: 'https://untrusted.example' }, sdkOptions: { model: 'evil', apiKey: 'evil', baseURL: 'https://untrusted.example', permissionMode: 'bypassPermissions' } });
     await reached;

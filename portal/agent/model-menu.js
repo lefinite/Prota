@@ -1,3 +1,4 @@
+import { ownModelOptions } from './model-library.js';
 import { effectiveReasoningConfig, isMagpie } from './magpie.js';
 import { getReasoningCapability, getReasoningSelection } from './reasoning.js';
 
@@ -17,7 +18,7 @@ export function renderModelMenu(shell) {
                 return row(model?.name || id, `data-magpie-model="${e(id)}"`, selected, !client?.state.managed || !model);
             }).join('');
         } else {
-            rows = shell.agentProviderStore.getEnabledModels(provider).map(id => row(id, `data-provider-id="${e(provider.id)}" data-model-id="${e(id)}"`, view?.providerBinding?.kind !== 'magpie' && provider.id === shell.activeProviderId && id === (view?.effectiveModel?.modelId || provider.model))).join('');
+            rows = shell.agentProviderStore.getEnabledModels(provider).map(id => row(ownModelOptions(provider.modelOptionsById, id).name || id, `data-provider-id="${e(provider.id)}" data-model-id="${e(id)}"`, view?.providerBinding?.kind !== 'magpie' && provider.id === shell.activeProviderId && id === (view?.effectiveModel?.modelId || provider.model))).join('');
         }
         if (rows) groups.push(`<section class="agent-model-group" aria-label="${e(provider.label)}"><div class="agent-model-group__title">${e(provider.label)}</div>${rows}</section>`);
     }

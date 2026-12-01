@@ -39,8 +39,8 @@ export class MagpieController {
         this.visibility = () => { if (!document.hidden) this.refresh().catch(() => {}); };
         document.addEventListener('visibilitychange', this.visibility);
         this.timer = setInterval(() => { if (!document.hidden) this.refresh().catch(() => {}); }, 2000);
-        this.events = new EventSource(shell.agentApi.url('/api/agent/magpie/events'));
-        this.events.addEventListener('magpie_status_changed', () => this.refresh().catch(() => {}));
+        // The existing visibility-aware poll keeps status current without holding
+        // another HTTP/1.1 connection per Portal tab indefinitely.
         window.addEventListener('pagehide', () => this.stop(), { once: true });
         await this.refresh();
     }
@@ -83,8 +83,13 @@ export class MagpieController {
                 method: 'POST', body: { kind: 'magpie', policy, pinnedModelId, expectedRevision: before.bindingRevision, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) } });
             if (sessionId === shell.agentSessionId) applyBindingView(shell, view);
             if (reasoningEffort === undefined) {
+                const provider = shell.agentProviderStore.providers.find(isMagpie);
+                if (policy === 'pinned') provider.pinnedModelId = view.providerBinding.pinnedModelId;
+                else delete provider.pinnedModelId;
                 shell.agentProviderStore.activateProvider(MAGPIE_ID); shell.syncAgentProviderStoreState();
-                shell.agentConfig = shell.buildAgentConfigFromActiveProvider(); shell.persistProviders(); shell.renderProviderList();
+                shell.agentConfig = shell.buildAgentConfigFromActiveProvider();
+                await shell.persistAgentModelPreference();
+                shell.renderProviderList();
             }
             if (reasoningEffort === undefined) shell.closeAgentInlineDropdowns();
             shell.renderAgentWorkbench();
@@ -137,18 +142,24 @@ export class MagpieController {
             shell.providerFormContent.after(this.details);
             this.details.innerHTML = `<header class="magpie-header"><div class="magpie-identity"><span class="magpie-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="m4 18 3-12 5 9 5-9 3 12"/></svg></span><div><h3>Magpie</h3></div></div><span class="magpie-status" role="status"><i></i><span data-magpie-status></span></span></header>
                 <section class="magpie-disconnected" data-magpie-offline hidden><h4>连接 Magpie 后即可添加模型</h4><p data-magpie-message></p><div class="magpie-install"><code>magpie plugin add github:lefinite/magpie-agent-prota</code><button type="button" data-magpie="install" aria-label="复制 Magpie 插件安装命令">复制命令</button></div><p>在 Magpie 的 Agents → Prota 中选择一个模型，连接会自动更新。</p></section>
-                <p class="magpie-binding-error" data-magpie-binding-error role="alert" hidden></p>
-                <div class="magpie-session" data-magpie-session hidden><span>当前会话</span><strong data-magpie-session-name></strong><button type="button" data-magpie="use">使用 Magpie</button></div>
+                <p class="magpie-binding-error" data-magpie-binding-error role="alert" hidden>当前会话的模型暂不可用，请在聊天中选择其他模型。</p>
+                <button type="button" class="us-secondary" data-magpie="use" hidden>用于当前对话</button>
                 <div data-magpie-library></div>
                 <details class="magpie-connection"><summary>连接信息<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg></summary><dl><dt>地址</dt><dd data-magpie-address></dd><dt>版本</dt><dd data-magpie-version></dd><dt>最近同步</dt><dd data-magpie-sync></dd></dl></details>`;
             this.library = new ModelLibrary(this.details.querySelector('[data-magpie-library]'), {
                 escape: value => shell.escapeHtml(value),
+                showModelDetails: true,
                 onChange: ids => {
                     if (!shell.editProviderDraft || !isMagpie(shell.editProviderDraft)) shell.editProviderDraft = structuredClone(shell.agentProviderStore.providers.find(isMagpie));
                     shell.editProviderDraft.enabledModels = [...ids];
                     shell.unifiedSettings?.userTouched.add('models');
                     shell.unifiedSettings?.refreshDirty();
                 }
+            });
+            this.details.querySelector('[data-model-actions]').prepend(this.details.querySelector('[data-magpie="use"]'));
+            const connection = this.details.querySelector('.magpie-connection');
+            connection.addEventListener('toggle', () => {
+                if (connection.open) shell.unifiedSettings?.connections.closeModelPanel();
             });
             this.details.onclick = async event => {
                 const button = event.target.closest('[data-magpie]');
@@ -162,38 +173,46 @@ export class MagpieController {
                 } catch (error) { shell.showToast(error.message || '操作失败，请重试。', true); }
             };
         }
+        const hide = (node, hidden) => { if (node && node.hidden !== hidden) node.hidden = hidden; };
         const selected = isMagpie(shell.getSelectedProvider());
-        this.details.hidden = !selected;
-        if (!selected) return false;
-        shell.providerFormContent.hidden = true;
-        if (shell.providerFormEmpty) shell.providerFormEmpty.hidden = true;
-        shell.agentSaveProviderBtn.hidden = false;
-        shell.agentDeleteProviderBtn.hidden = true;
+        hide(this.details, !selected);
+        if (!selected) {
+            this.library.closeOptions();
+            return false;
+        }
+        hide(shell.providerFormContent, true);
+        hide(shell.providerFormEmpty, true);
+        hide(shell.agentSaveProviderBtn, false);
+        hide(shell.agentDeleteProviderBtn, true);
         const state = this.state, view = shell.agentModelView;
         const provider = shell.getSelectedProvider();
         const enabled = Array.isArray(provider?.enabledModels) ? provider.enabledModels : [state.defaultModel].filter(Boolean);
-        const text = (selector, value) => { this.details.querySelector(selector).textContent = value || '—'; };
+        const text = (selector, value = '') => {
+            const node = this.details.querySelector(selector);
+            const label = value || '—';
+            if (node.textContent !== label) node.textContent = label;
+        };
         const managed = Boolean(state.managed);
         text('[data-magpie-status]', managed ? '已连接' : statusText(state));
         this.details.querySelector('.magpie-status').classList.toggle('is-connected', managed);
-        this.details.querySelector('[data-magpie-offline]').hidden = managed;
+        hide(this.details.querySelector('[data-magpie-offline]'), managed);
         text('[data-magpie-message]', state.errorCode === 'not_registered' ? '在 Magpie 中安装 Prota 插件，然后选择模型。' : '确认 Magpie 已启动，并已安装 Prota 插件。');
         const active = view?.providerBinding?.kind === 'magpie';
-        const error = this.details.querySelector('[data-magpie-binding-error]');
-        error.hidden = !active || !view.modelBindingError;
-        error.textContent = '当前会话的模型暂不可用，请在聊天中选择其他模型。';
-        this.details.querySelector('[data-magpie-session]').hidden = !managed;
-        text('[data-magpie-session-name]', active ? (view.effectiveModel?.name || view.effectiveModel?.modelId || '尚未选择模型') : '尚未使用 Magpie');
+        hide(this.details.querySelector('[data-magpie-binding-error]'), !active || !view.modelBindingError);
         const use = this.details.querySelector('[data-magpie="use"]');
-        use.hidden = active;
-        use.disabled = !managed || shell.agentRunState.active || shell._agentModelSwitching || this.savingModels;
+        hide(use, active || !managed);
+        const locked = !!(!managed || shell.agentRunState.active || shell._agentModelSwitching || this.savingModels);
+        if (use.disabled !== locked) use.disabled = locked;
         text('[data-magpie-address]', state.baseURL);
         text('[data-magpie-version]', state.version);
         const date = new Date(state.lastSyncAt);
         text('[data-magpie-sync]', Number.isNaN(date.getTime()) ? null : date.toLocaleString('zh-CN', { hour12: false }));
         const catalog = this.models.map(model => ({ id: model.id, name: model.name || model.id }));
+        const optionsById = Object.fromEntries(this.models.map(model => [model.id, {
+            input: model.input, contextWindow: model.context, maxTokens: model.output
+        }]));
         for (const id of enabled) if (!catalog.some(model => model.id === id)) catalog.push({ id, name: id, unavailable: true });
-        this.library.update({ key: MAGPIE_ID, catalog, selected: enabled,
+        this.library.update({ key: MAGPIE_ID, catalog, selected: enabled, optionsById,
             disabled: this.savingModels || shell.agentRunState.active,
             emptyMessage: managed ? 'Magpie 暂未提供可用模型' : '等待 Magpie 连接' });
         return true;

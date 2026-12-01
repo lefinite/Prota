@@ -263,6 +263,52 @@ class RuntimePackageTests(unittest.TestCase):
         self.assertFalse((second/'__prota_runtime'/new['canvasRuntimeHash']).exists())
         self.assertEqual((second/old['canvasEntryPath']).read_bytes(),old_entry)
 
+    def test_missing_published_canvas_is_recovered_from_verified_archive(self):
+        import secrets
+        from server.share_security import create_policy, save_policy
+
+        make_canvas(self.root, 'b')
+        payload = {
+            'enabled': True, 'shareType': 'static', 'mode': 'folder', 'projectId': 'demo',
+            'pages': [{'id': page, 'version': 'v1'} for page in ('a', 'b')],
+        }
+        share = self.root / 'shares/old-folder-static.html'
+        share.write_text(build_share_page_html(pin_share_pages(self.root, payload)))
+        token = secrets.token_urlsafe(32)
+        save_policy(self.root, share.name, create_policy({'expiresInDays': 0}, token), mcp_token=token)
+        deployer = VercelDeployer(self.root, APP)
+        first = self.root / 'first'
+        content = deployer.prepare_gateway(first, deployer.prepare(first, [share]), [share])
+        previous = self.root / 'data/published-static'
+        shutil.copytree(content, previous)
+        shutil.copytree(content.parent / 'mcp-context', previous / '.mcp')
+        shutil.copy2(first / 'published-access.json', previous / '.share-access.json')
+        manifest_path = Path('.mcp') / share.name / 'manifest.json'
+        original_manifest = (previous / manifest_path).read_bytes()
+        first_entry, second_entry = [Path(page['canvasEntryPath']) for page in payload['pages']]
+        shutil.rmtree(previous / first_entry.parent)
+        missing_asset = second_entry.parent / 'boards/home/index.html'
+        (previous / missing_asset).unlink()
+        (self.version / 'boards/home/index.html').write_text('unpublished edit')
+        new_share = self.root / 'shares/new-static.html'
+        new_share.write_text(build_share_page_html(self.payload()))
+
+        second = self.root / 'second'
+        staged = deployer.prepare(second, [new_share])
+        self.assertEqual((staged / manifest_path).read_bytes(), original_manifest)
+        output = deployer.prepare_gateway(second, staged, [new_share])
+        self.assertEqual((output / first_entry).read_bytes(), (content / first_entry).read_bytes())
+        self.assertEqual((output / missing_asset).read_bytes(), (content / missing_asset).read_bytes())
+        self.assertTrue((output / 'shares' / new_share.name).is_file())
+        self.assertFalse((previous / first_entry).exists())
+
+        archived_board = self.root / 'data/share-archive' / first_entry.parent / 'boards/home/index.html'
+        archived_board.write_text('tampered archive')
+        with self.assertRaisesRegex(ValueError, 'old-folder-static.html.*画布分享归档校验失败'):
+            deployer.prepare(self.root / 'tampered', [])
+        withdrawn = deployer.prepare(self.root / 'withdrawn', [], revoke_files=[share.name])
+        self.assertFalse((withdrawn / 'shares' / share.name).exists())
+
     def test_page_owned_extensions_survive_migration_copy_zip_and_legacy_backup_recovery(self):
         from server.canvas_runtime_package import page_extensions, copy_version
         legacy = make_canvas(self.root,'extension',legacy=True)

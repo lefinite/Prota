@@ -471,12 +471,15 @@ class AgentProviderConfigStore {
             if (usedIds.has('integration:magpie')) return false;
             usedIds.add('integration:magpie'); return true;
         }).map((provider) => {
-            if (provider.id === 'integration:magpie' || provider.adapter === 'magpie') return { id: 'integration:magpie', kind: 'integration', adapter: 'magpie', label: 'Magpie', presetId: null, apiType: 'openai-responses', model: '', baseURL: '', apiKey: '', sdkOptions: {}, models: [], endpointCandidates: [], ...(Array.isArray(provider.enabledModels) ? { enabledModels: [...new Set(provider.enabledModels.filter(v => typeof v === 'string' && v.trim()))] } : {}) };
+            if (provider.id === 'integration:magpie' || provider.adapter === 'magpie') return { id: 'integration:magpie', kind: 'integration', adapter: 'magpie', label: 'Magpie', presetId: null, apiType: 'openai-responses', model: '', baseURL: '', apiKey: '', sdkOptions: {}, models: [], endpointCandidates: [],
+                ...(typeof provider.pinnedModelId === 'string' && provider.pinnedModelId.trim() ? { pinnedModelId: provider.pinnedModelId.trim().slice(0, 500) } : {}),
+                ...(Array.isArray(provider.enabledModels) ? { enabledModels: [...new Set(provider.enabledModels.filter(v => typeof v === 'string' && v.trim()))] } : {}) };
             const normalized = cloneAgentProviderValue(provider, { ...provider });
             let id = String(normalized.id || '').trim();
             if (!id || usedIds.has(id)) id = createAgentProviderInstanceId();
             usedIds.add(id);
             normalized.id = id;
+            if (normalized.presetId === 'None') normalized.presetId = null;
             normalized.sdkOptions = cloneAgentProviderValue(normalized.sdkOptions, {});
             delete normalized.sdkOptions.planMode;
             if (normalized.sdkOptions.permissionMode === 'plan') normalized.sdkOptions.permissionMode = 'default';
@@ -715,6 +718,7 @@ class AgentProviderConfigStore {
         provider.baseURL = has('baseURL') ? draft.baseURL : (provider.baseURL || '');
         provider.apiKey = has('apiKey') ? draft.apiKey : (provider.apiKey || '');
         provider.sdkOptions = has('sdkOptions') ? (draft.sdkOptions || {}) : (provider.sdkOptions || {});
+        if (has('modelOptionsById')) provider.modelOptionsById = cloneAgentProviderValue(draft.modelOptionsById, {});
         if (has('modelCapabilities')) provider.modelCapabilities = JSON.parse(JSON.stringify(draft.modelCapabilities || {}));
         provider.endpointCandidates = this.getEndpointCandidates(provider);
         provider.updatedAt = Date.now();
@@ -724,8 +728,11 @@ class AgentProviderConfigStore {
 
     buildConfig(provider = this.getActiveProvider()) {
         if (!provider) return { provider: '', apiType: 'anthropic-messages', model: '', baseURL: '', apiKey: '', sdkOptions: {} };
-        if (provider.id === 'integration:magpie') return { provider: 'integration:magpie', kind: 'integration', adapter: 'magpie', sdkOptions: {} };
+        if (provider.id === 'integration:magpie') return { provider: 'integration:magpie', kind: 'integration', adapter: 'magpie', sdkOptions: {},
+            ...(provider.pinnedModelId ? { pinnedModelId: provider.pinnedModelId } : {}) };
         const preset = provider.presetId ? this.getPreset(provider.presetId) : null;
+        const options = provider.modelOptionsById;
+        const modelOptions = options && Object.hasOwn(options, provider.model) ? options[provider.model] : {};
         return {
             provider: provider.presetId || provider.id,
             providerId: provider.id,
@@ -735,7 +742,7 @@ class AgentProviderConfigStore {
             apiKey: provider.apiKey || '',
             sdkOptions: provider.sdkOptions || {},
             models: this.getModelOptions(provider),
-            modelCapabilities: JSON.parse(JSON.stringify(provider.modelCapabilities || {})),
+            modelCapabilities: cloneAgentProviderValue({ ...provider.modelCapabilities, ...modelOptions }, {}),
             endpointCandidates: this.getEndpointCandidates(provider)
         };
     }

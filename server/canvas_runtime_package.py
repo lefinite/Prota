@@ -290,7 +290,7 @@ def freeze_canvas_page(root, directory, parts, runtime_hash, app=None):
     if docs.is_dir():
         for relative, file in public_files(docs):
             entries['/'.join(parts[:2]) + '/docs/' + relative.as_posix()] = safe_file(file)
-    snapshot_hash = digest(json.dumps({'runtime':runtime_hash, 'files':{name:digest(content) for name, content in sorted(entries.items())}}, sort_keys=True, separators=(',', ':')).encode())
+    snapshot_hash = canvas_snapshot_hash(entries, runtime_hash)
     relative_root = '__prota_canvas/' + snapshot_hash
     archive = Path(root).resolve() / 'data/share-archive'
     target = archive / relative_root
@@ -313,6 +313,25 @@ def freeze_canvas_page(root, directory, parts, runtime_hash, app=None):
                 if not target.is_dir():
                     raise
     return relative_root + '/src/pages/' + '/'.join(parts) + '/index.html'
+
+
+def canvas_snapshot_hash(entries, runtime_hash):
+    return digest(json.dumps({'runtime': runtime_hash, 'files': {
+        name: digest(content) for name, content in entries.items()
+    }}, sort_keys=True, separators=(',', ':')).encode())
+
+
+def verify_canvas_snapshot(root, entry, parts, runtime_hash):
+    directory = snapshot_directory(root, entry, parts)
+    page = directory.parent
+    entries = {
+        '/'.join(parts[:2]) + '/' + relative.relative_to(page).as_posix(): safe_file(relative)
+        for folder in (directory, page / 'docs') if folder.is_dir()
+        for _, relative in public_files(folder)
+    }
+    if canvas_snapshot_hash(entries, runtime_hash) != SNAPSHOT_PATH.fullmatch(entry)[1]:
+        raise ValueError('画布分享归档校验失败。')
+    return directory
 
 
 def pin_share_pages(root, payload, app=None):

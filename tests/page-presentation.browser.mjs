@@ -155,9 +155,12 @@ try {
     const currentSession = await page.evaluate(() => window.shell.agentSessionId);
     await page.evaluate(() => { window.shell.agentInput.value = '保留的输入草稿'; });
     await preview.locator('#selection-tools [data-action=agent]').click();
-    await wait(() => page.evaluate(() => window.shell.agentWorkbenchOpen && window.shell.agentSessionContext?.pageId === 'infinite'), 'reuse current Agent');
-    assert.equal(await page.evaluate(() => window.shell.agentSessionId), currentSession, 'canvas must not create or switch Agent sessions');
-    assert.equal(await page.locator('#agentInput').inputValue(), '保留的输入草稿');
+    await wait(() => page.evaluate(() => window.shell.agentWorkbenchOpen
+        && window.shell.agentSessionContext?.pageId === 'infinite'
+        && window.shell.getAgentCanvasContextSelection()[0]?.type === 'text'), 'open Agent for the selected canvas text');
+    assert.notEqual(await page.evaluate(() => window.shell.agentSessionId), currentSession, 'canvas opens a page session separately from the new-page session');
+    assert.equal(await page.locator('#agentInput').inputValue(), '');
+    assert.equal(await page.evaluate(id => window.shell.agentComposerDrafts.get(id)?.message, currentSession), '保留的输入草稿');
     assert.equal(await preview.locator('#agent-composer,#agent-prompt').count(), 0);
     assert.equal(canvasRun, undefined, 'opening current Agent must never submit automatically');
     await page.locator('#agentInput').fill('把选中文本改成更明确的标题');

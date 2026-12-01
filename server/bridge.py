@@ -103,9 +103,12 @@ def normalize_agent_provider_config(data):
             if magpie_seen:
                 continue
             magpie_seen = True
+            pinned_model_id = raw.get('pinnedModelId')
+            pinned_model = {'pinnedModelId': pinned_model_id.strip()[:500]} if isinstance(pinned_model_id, str) and pinned_model_id.strip() else {}
             providers.append({'id': 'integration:magpie', 'kind': 'integration', 'adapter': 'magpie',
                               'label': 'Magpie', 'presetId': None, 'apiType': 'openai-responses',
-                              'model': '', 'baseURL': '', 'apiKey': '', 'sdkOptions': {}, 'models': [], 'endpointCandidates': [], **enabled_models})
+                              'model': '', 'baseURL': '', 'apiKey': '', 'sdkOptions': {}, 'models': [], 'endpointCandidates': [],
+                              **enabled_models, **pinned_model})
             continue
         if raw.get('kind') not in (None, 'provider') or raw.get('adapter') not in (None, ''):
             raise ValueError('Invalid provider kind or adapter')
@@ -118,11 +121,20 @@ def normalize_agent_provider_config(data):
             sdk_options['permissionMode'] = 'default'
         raw_models = raw.get('models', [])
         raw_endpoints = raw.get('endpointCandidates', [])
+        raw_model_options = raw.get('modelOptionsById')
+        model_options = {}
+        if isinstance(raw_model_options, dict):
+            for model_id, values in list(raw_model_options.items())[:500]:
+                model_id = model_id.strip()[:300]
+                normalized = normalize_model_capabilities(values)
+                if model_id and normalized:
+                    model_options[model_id] = normalized
         providers.append({
             **enabled_models,
+            **({'modelOptionsById': model_options} if model_options else {}),
             'id': provider_id,
             'label': str(raw.get('label', '')).strip()[:200],
-            'presetId': str(raw.get('presetId', '')).strip()[:200] or None,
+            'presetId': str(raw.get('presetId') or '').strip()[:200] or None,
             'apiType': str(raw.get('apiType', 'anthropic-messages')).strip()[:100],
             'model': str(raw.get('model', '')).strip()[:300],
             'baseURL': str(raw.get('baseURL', '')).strip()[:2000],
@@ -2181,7 +2193,7 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
             return str(workspace.CONFIG_DIR / 'template-states.json')
         if clean == 'workspace-data.js':
             return str(workspace.workspace_root() / 'portal/shell.js')
-        asset = clean in {'data/projects.json', 'data/projects.snapshot.json'} or any(clean == prefix or clean.startswith(prefix + '/') for prefix in ('src/pages', 'assets', 'shares', 'data/agent-uploads'))
+        asset = clean in {'data/projects.json', 'data/projects.snapshot.json'} or any(clean == prefix or clean.startswith(prefix + '/') for prefix in ('src/pages', 'src/template-library', 'assets', 'shares', 'data/agent-uploads'))
         if asset:
             root = workspace.workspace_root()
             resolved = (root / clean).resolve()
@@ -2337,7 +2349,7 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
         if clean_path in {'/api/boards/versions/create', '/api/boards/versions/restore', '/api/boards/versions/manage', '/api/boards/transactions/recover'}:
             from server.board_http import mutate
             return mutate(self, workspace)
-        if clean_path in {'/api/canvas/save', '/api/canvas/upgrade'}:
+        if clean_path in {'/api/canvas/save', '/api/canvas/upgrade', '/api/canvas/paste-resources'}:
             if not self.workspace_local() or not self.headers.get('Content-Type', '').startswith('application/json'):
                 return self.workspace_reply(403, {'error': '只能在本机保存画布。'})
             if workspace.bridge_locked():
@@ -2347,6 +2359,9 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
                 if length <= 0 or length > 24 * 1024 * 1024:
                     return self.workspace_reply(413, {'error': '画布数据过大，请减少图片或使用本版本 assets 文件。'})
                 from server.canvas_store import save_canvas, upgrade_runtime
+                if clean_path == '/api/canvas/paste-resources':
+                    from server.canvas_store import copy_canvas_resources
+                    return self.workspace_reply(200, copy_canvas_resources(workspace.workspace_root(), json.loads(self.rfile.read(length))))
                 if clean_path == '/api/canvas/upgrade':
                     from server.canvas_runtime_package import migrate_entry
                     return self.workspace_reply(200, migrate_entry(workspace.workspace_root(), json.loads(self.rfile.read(length)), get_application_root()))
@@ -4792,8 +4807,30 @@ if __name__ == '__main__':
     start_worker(workspace.workspace_root, workspace.bridge_locked)
     from server.prd_autosave import start_worker as start_prd_worker
     start_prd_worker(workspace.workspace_root, workspace.bridge_locked)
+    from server.share_expiry import start_worker as start_share_expiry_worker
+    start_share_expiry_worker(workspace.workspace_root, workspace.bridge_locked)
 
     with ReusableTCPServer(("", PORT), BridgeHandler) as httpd:
+        import signal
+        import threading
+
+        def _handle_terminate(signum, frame):
+            threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+        signal.signal(signal.SIGTERM, _handle_terminate)
+        signal.signal(signal.SIGINT, _handle_terminate)
+
+        if os.environ.get('PROTA_PARENT_WATCH') == '1':
+            def _watch_parent():
+                try:
+                    while sys.stdin.buffer.read(1):
+                        pass
+                except Exception:
+                    pass
+                httpd.shutdown()
+
+            threading.Thread(target=_watch_parent, daemon=True).start()
+
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:

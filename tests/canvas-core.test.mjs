@@ -78,3 +78,36 @@ test('selection toolbar stays above or below its object even when chrome blocks 
  assert.equal(rect.x,400);
  assert.ok(Math.abs(rect.y-anchor.y)<200);
 });
+
+test('resize snapping follows all eight handles and preserves opposite anchors',()=>{
+ const item={...node('a'),x:100,y:100,width:100,height:100};
+ const targets=[{x:50,y:50,width:200,height:200}];
+ for(const handle of ['e','w','n','s','ne','nw','se','sw']){
+  const dx=handle.includes('w')?-47:handle.includes('e')?47:0;
+  const dy=handle.includes('n')?-47:handle.includes('s')?47:0;
+  const {nodes:[n],guides}=C.snapResize(C.bounds([item]),[item],handle,dx,dy,targets);
+  if(handle.includes('w')){assert.equal(n.x,50);assert.equal(n.x+n.width,200);}
+  if(handle.includes('e')){assert.equal(n.x,100);assert.equal(n.x+n.width,250);}
+  if(handle.includes('n')){assert.equal(n.y,50);assert.equal(n.y+n.height,200);}
+  if(handle.includes('s')){assert.equal(n.y,100);assert.equal(n.y+n.height,250);}
+  assert.equal(guides.length,handle.length);
+ }
+});
+test('resize snapping respects screen threshold, text height and minimum size',()=>{
+ const a={...node('a'),x:100,y:100},target={x:250,y:250,width:100,height:100};
+ const run=(dx,options={},targets=[target])=>C.snapResize(C.bounds([a]),[a],'se',dx,47,targets,options);
+ assert.equal(run(47,{zoom:2}).guides.length,0);
+ assert.equal(run(48,{zoom:2}).nodes[0].width,150);
+ assert.deepEqual(run(47,{widthOnly:true}).guides,[['x',250]]);
+ const clamped=C.snapResize(C.bounds([a]),[a],'w',90,0,[{x:190,y:0,width:100,height:100}]);
+ assert.equal(clamped.nodes[0].width,16);assert.deepEqual(clamped.guides,[]);
+});
+test('resize snapping retains Shift ratio and scales a multiple selection together',()=>{
+ const a={...node('a'),x:100,y:100,width:100,height:50};
+ const r=C.snapResize(C.bounds([a]),[a],'se',47,20,[{x:250,y:250,width:100,height:100}],{keepRatio:true});
+ assert.equal(r.nodes[0].width,150);assert.equal(r.nodes[0].height,75);
+ assert.deepEqual(r.guides,[['x',250]]);
+ const items=[{...a,width:40},{...a,id:'b',x:160,width:40}];
+ const m=C.snapResize(C.bounds(items),items,'e',47,0,[{x:250,y:300,width:100,height:100}]);
+ assert.equal(m.nodes[0].width,60);assert.equal(m.nodes[1].x,190);assert.equal(m.nodes[1].x+m.nodes[1].width,250);
+});

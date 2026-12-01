@@ -30,7 +30,7 @@ export function fingerprint(directory) {
 export function dependenciesReady(directory, installedFingerprint) {
     try {
         const lock = JSON.parse(fs.readFileSync(path.join(directory, 'package-lock.json')));
-        for (const name of ['playwright']) {
+        for (const name of ['playwright', 'pi-web-access']) {
             const installed = JSON.parse(fs.readFileSync(path.join(directory, 'node_modules', name, 'package.json')));
             if (installed.version !== lock.packages['node_modules/' + name].version) return false;
         }
@@ -191,6 +191,55 @@ async function main() {
         fs.mkdirSync(path.join(root, 'logs'), { recursive: true });
         // Initialize once before Python and Node can both create a new workspace.
         execute(python, ['-c', 'from server.workspace import workspace_root; workspace_root()'], { cwd: root, env: environment });
+        if (process.env.PROTA_HOST_MANAGED === '1') {
+            if (agent?.activeRuns && (health?.installation !== identity || health?.build !== bridgeBuild || agent?.installation !== identity || agent?.build !== expectedAgentBuild)) {
+                throw Error('Prota 正在生成内容，请完成当前任务后再重新启动。');
+            }
+            // Host-managed mode: clean up any legacy orphaned listeners owned by this installation,
+            // then hand off a launch plan so Prota.app spawns and supervises both servers directly.
+            await releaseOwnedPort(bridgePort, 'server/bridge.py');
+            await releaseOwnedPort(agentPort, 'server/agent-server.mjs');
+            const planPath = statusFile ? statusFile + '.plan.json' : path.join(runtime, 'launch-plan.json');
+            const plan = {
+                root,
+                identity,
+                bridgePort,
+                agentPort,
+                bridgeBuild,
+                agentBuild: expectedAgentBuild,
+                portalUrl: bridgeBase + '/portal/index.html',
+                bridgeHealthUrl: bridgeBase + '/api/product/health',
+                agentHealthUrl: agentBase + '/api/agent/health',
+                bridge: {
+                    command: python,
+                    args: [path.join(root, 'server/bridge.py')],
+                    logFile: path.join(root, 'logs/bridge.log'),
+                },
+                agent: {
+                    command: process.execPath,
+                    args: ['--env-file-if-exists=.env', path.join(root, 'server/agent-server.mjs')],
+                    logFile: path.join(root, 'logs/agent-server.log'),
+                },
+                env: {
+                    PATH: environment.PATH || '',
+                    PYTHONUTF8: environment.PYTHONUTF8 || '1',
+                    READIFY_AGENT_HOST: '127.0.0.1',
+                    READIFY_PORT: String(bridgePort),
+                    READIFY_AGENT_PORT: String(agentPort),
+                    ...(environment.SSL_CERT_FILE ? { SSL_CERT_FILE: environment.SSL_CERT_FILE } : {}),
+                    ...(environment.HTTP_PROXY ? { HTTP_PROXY: environment.HTTP_PROXY } : {}),
+                    ...(environment.HTTPS_PROXY ? { HTTPS_PROXY: environment.HTTPS_PROXY } : {}),
+                    ...(environment.http_proxy ? { http_proxy: environment.http_proxy } : {}),
+                    ...(environment.https_proxy ? { https_proxy: environment.https_proxy } : {}),
+                    ...(environment.READIFY_CONFIG_DIR ? { READIFY_CONFIG_DIR: environment.READIFY_CONFIG_DIR } : {}),
+                    ...(environment.READIFY_WORKSPACE ? { READIFY_WORKSPACE: environment.READIFY_WORKSPACE } : {}),
+                },
+            };
+            fs.writeFileSync(planPath + '.next', JSON.stringify(plan, null, 2));
+            fs.renameSync(planPath + '.next', planPath);
+            status(4, '启动本机服务', '正在由 Prota 宿主启动服务。', false, 'prepared');
+            return;
+        }
         if (health?.installation !== identity || health?.build !== bridgeBuild) {
             if (agent?.activeRuns) throw Error('Prota 正在生成内容，请完成当前任务后再重新启动。');
             await releaseOwnedPort(bridgePort, 'server/bridge.py');

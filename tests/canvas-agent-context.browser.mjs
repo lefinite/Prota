@@ -21,12 +21,17 @@ try {
     const pages = [{ id: 'legacy', name: '阅读设置' }, { id: 'website', name: 'EPUB 排版', targetDevice: 'web' }, { id: 'widget', name: '小组件画布', targetDevice: 'canvas' }, { id: 'infinite', name: '无限画布', targetDevice: 'canvas', pageMode: 'infinite-canvas' }]
         .map(page => ({ ...page, versions: ['v1'], activeVersion: 'v1', parentId: 'examples' }));
     await write('workspace.json', JSON.stringify({ id: 'page-search-fixture', formatVersion: 1 }));
-    await write('data/projects.json', JSON.stringify({ projects: [{ id: 'demo', name: '页面搜索验证', folders: [{ id: 'examples', name: '示例' }], pages }], activeProjectId: 'demo', activePageId: 'legacy' }));
+    const projects = [
+        { id: 'demo', name: '页面搜索验证', folders: [{ id: 'examples', name: '示例' }], pages },
+        { id: 'other', name: '另一个项目', pages: [{ id: 'overview', name: '另一个项目的概览', versions: ['v1'], activeVersion: 'v1' }] }
+    ];
+    await write('data/projects.json', JSON.stringify({ projects, activeProjectId: 'demo', activePageId: 'legacy' }));
     for (const page of pages) {
         await write(`src/pages/demo/${page.id}/v1/index.html`, `<!doctype html><html><body><h1>${page.name}</h1></body></html>`);
         await write(`src/pages/demo/${page.id}/v1/styles.css`, 'body { margin: 0; }');
         await write(`src/pages/demo/${page.id}/v1/app.js`, '');
     }
+    await write('src/pages/other/overview/v1/index.html', '<!doctype html><h1>另一个项目的概览</h1>');
     await fs.mkdir(config);
     await fs.writeFile(path.join(config, 'workspace.json'), JSON.stringify({ path: root }));
     await fs.writeFile(path.join(config, 'agent-provider-config.json'), JSON.stringify({ providers: [{ id: 'fixture', label: '测试模型', model: 'fixture-model', apiKey: 'fixture-key', baseURL: 'https://example.invalid/v1', apiType: 'openai-completions', sdkOptions: {} }], activeProviderId: 'fixture', selectedProviderId: 'fixture' }));
@@ -50,7 +55,11 @@ try {
     await page.route(/http:\/\/(localhost|127\.0\.0\.1):8080\//, route => route.continue({ url: route.request().url().replace(/http:\/\/(localhost|127\.0\.0\.1):8080\//, `${base}/`) }));
     await page.route(/http:\/\/(localhost|127\.0\.0\.1):8081\//, route => route.continue({ url: route.request().url().replace(/:8081\//, `:${agentPort}/`) }));
     await page.goto(`${base}/portal/index.html`, { waitUntil: 'domcontentloaded' });
-    await wait(() => page.evaluate(() => Boolean(window.shell?.projects?.projects?.length && window.shell?.getAgentSkill('create-new-page'))), 'shell metadata and skills');
+    try {
+        await wait(() => page.evaluate(() => Boolean(window.shell?.projects?.projects?.length && window.shell?.getAgentSkill('create-new-page'))), 'shell metadata and skills');
+    } catch (error) {
+        throw new Error([error.message, ...errors].join('\n'), { cause: error });
+    }
 
     await page.evaluate(() => {
         const shell = window.shell;
@@ -62,6 +71,149 @@ try {
     });
     await page.evaluate(() => window.shell.switchPage('legacy', 'v1'));
     await page.frameLocator('#mainIframe').locator('h1').waitFor();
+
+    const entry = page.locator('#agentWorkbenchToggle');
+    const currentSession = () => page.evaluate(() => window.shell.agentSessionId);
+    const createSession = async (pageId, projectId = 'demo') => {
+        const response = await fetch(`http://127.0.0.1:${agentPort}/api/agent/session`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ projectId, pageId, version: 'v1', title: '新会话' })
+        });
+        assert.equal(response.ok, true, await response.clone().text());
+        return (await response.json()).sessionId;
+    };
+    const earlier = await createSession('legacy');
+    const latest = await createSession('website');
+    await page.evaluate(() => {
+        window.shell.closeAgentWorkbench();
+        window.shell.agentSessionSearch = '不匹配的搜索';
+    });
+    await entry.focus();
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(id => window.shell.agentWorkbenchOpen && window.shell.agentSessionId === id, latest);
+    assert.equal(await page.evaluate(() => window.shell.agentSessionContext.pageId), 'website');
+    await page.waitForFunction(() => window.shell.activePageId === 'website');
+    await page.frameLocator('#mainIframe').getByRole('heading', { name: 'EPUB 排版' }).waitFor();
+    await page.evaluate(() => window.shell.switchPage('legacy', 'v1'));
+    const legacyFrame = page.frameLocator('#mainIframe');
+    await legacyFrame.getByRole('heading', { name: '阅读设置' }).waitFor();
+    await legacyFrame.locator('body').evaluate(() => {
+        parent.postMessage({ type: 'prota:canvas-selection', selected: [{ id: 'fresh', name: '新选区' }] }, location.origin);
+    });
+    await page.waitForFunction(() => window.shell.canvasSelection?.selected?.[0]?.id === 'fresh');
+    await legacyFrame.locator('body').evaluate(() => {
+        parent.postMessage({ type: 'prota:canvas-open-agent' }, location.origin);
+    });
+    await page.waitForFunction(({ earlier, latest }) => {
+        const shell = window.shell;
+        return shell.agentSessionId && ![earlier, latest].includes(shell.agentSessionId)
+            && shell.getAgentCanvasContextSelection().some(item => item.id === 'fresh');
+    }, { earlier, latest });
+    const pageSession = await currentSession();
+    await page.evaluate(() => window.shell.prdModule.askAiAboutSelection('本页 PRD 选区'));
+    assert.equal(await currentSession(), pageSession, 'PRD uses the already open session for this page');
+    assert.match(await page.locator('#agentPrdContextBar').textContent(), /本页 PRD 选区/);
+
+    await entry.click();
+    await page.evaluate(() => window.shell.prdModule.askAiAboutSelection('关闭后继续使用最近的本页会话'));
+    assert.equal(await currentSession(), pageSession, 'closed workbench reopens the latest session for this page');
+    await createSession('website');
+    await page.evaluate(() => window.shell.prdModule.askAiAboutSelection('继续当前页'));
+    assert.equal(await currentSession(), pageSession, 'open session for this page takes precedence over a newer session on another page');
+    await entry.click();
+    await page.locator('#addPageBtn').click();
+    await page.waitForFunction(id => window.shell.agentSessionId !== id && window.shell.agentActiveSkill?.id === 'create-new-page', pageSession);
+    const newPageSession = await currentSession();
+    assert.equal(await page.evaluate(() => window.shell.agentSessionScope), 'global');
+    assert.equal(await page.locator('#agentPrdContextBar').isVisible(), false, 'a new-page session has no PRD draft from the existing page');
+    await entry.click();
+    await page.locator('#addPageBtn').click();
+    await page.waitForFunction(id => window.shell.agentSessionId !== id && window.shell.agentActiveSkill?.id === 'create-new-page', newPageSession);
+
+    for (const width of [1440, 1024, 860]) {
+        await page.setViewportSize({ width, height: 900 });
+        assert.equal(await entry.isVisible(), true);
+        assert.equal(await page.locator('#agentInput').isVisible(), true);
+        await page.screenshot({ path: path.join(temporary, `agent-session-${width}.png`) });
+    }
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    const olderOtherSession = await createSession('overview', 'other');
+    const beforeImport = await currentSession();
+    await page.evaluate(() => {
+        window.shell.skillImportUrlInput.value = 'https://example.invalid/skill';
+        return window.shell.startSkillImportByUrl();
+    });
+    assert.notEqual(await currentSession(), beforeImport);
+    assert.equal(await page.evaluate(() => window.shell.agentSessionScope), 'global');
+    assert.match(await page.locator('#agentInput').inputValue(), /example\.invalid\/skill/);
+
+    const importSession = await currentSession();
+    await entry.click();
+    await entry.click();
+    await page.waitForFunction(id => {
+        const shell = window.shell;
+        return shell.agentWorkbenchOpen && shell.agentSessionId !== id
+            && shell.agentSessionContext?.projectId === 'demo' && shell.agentSessionContext.pageId === 'legacy';
+    }, importSession);
+    const demoSession = await currentSession();
+
+    await entry.click();
+    await page.evaluate(() => window.shell.enterProject('other'));
+    await page.frameLocator('#mainIframe').getByRole('heading', { name: '另一个项目的概览' }).waitFor();
+    await entry.click();
+    await page.waitForFunction(id => {
+        const shell = window.shell;
+        return shell.agentWorkbenchOpen && shell.agentSessionId !== id
+            && shell.agentSessionContext?.projectId === 'other' && shell.agentSessionContext.pageId === 'overview';
+    }, demoSession);
+    const otherSession = await currentSession();
+    assert.notEqual(otherSession, olderOtherSession, 'a different latest project starts a new session even when an older session matches');
+    assert.equal(await page.evaluate(() => window.shell.activeProjectId), 'other');
+
+    await entry.click();
+    await page.evaluate(() => window.shell.switchTopView('projects'));
+    await entry.click();
+    await page.waitForFunction(id => {
+        const shell = window.shell;
+        return shell.agentWorkbenchOpen && shell.agentSessionId !== id && shell.agentSessionScope === 'global';
+    }, otherSession);
+    assert.equal(await page.evaluate(() => window.shell.currentTopView), 'projects');
+    const outsideSession = await currentSession();
+    await page.locator('#agentInput').fill('项目外的输入草稿');
+    await entry.click();
+    await page.evaluate(() => window.shell.switchTopView('templates'));
+    await entry.click();
+    await page.waitForFunction(id => window.shell.agentWorkbenchOpen && window.shell.agentSessionId === id, outsideSession);
+    assert.equal(await page.locator('#agentInput').inputValue(), '项目外的输入草稿');
+    assert.equal(await page.evaluate(() => window.shell.currentTopView), 'templates');
+    await page.screenshot({ path: path.join(temporary, 'outside-project-session.png') });
+
+    await entry.click();
+    await page.evaluate(() => window.shell.enterProject('demo'));
+    await page.frameLocator('#mainIframe').getByRole('heading', { name: '阅读设置' }).waitFor();
+    await page.evaluate(() => window.shell.openNewPageAgentFlow({ projectId: 'demo' }));
+    const insideGlobal = await currentSession();
+    assert.equal(await page.evaluate(() => window.shell.agentSessionScope), 'global');
+    await entry.click();
+    await page.evaluate(() => window.shell.switchTopView('projects'));
+    await entry.click();
+    await page.waitForFunction(({ outsideSession, insideGlobal }) => {
+        const shell = window.shell;
+        return shell.agentWorkbenchOpen && shell.agentSessionScope === 'global'
+            && ![outsideSession, insideGlobal].includes(shell.agentSessionId);
+    }, { outsideSession, insideGlobal });
+    assert.equal(await page.locator('#agentInput').inputValue(), '');
+    await entry.click();
+    await page.evaluate(() => window.shell.enterProject('demo'));
+    await page.frameLocator('#mainIframe').getByRole('heading', { name: '阅读设置' }).waitFor();
+    await page.evaluate(() => {
+        window.shell.openAgentWorkbench();
+        window.shell.agentSessionSearch = '';
+        window.shell.agentSessionContext = { projectId: 'demo', pageId: 'legacy', version: 'v1' };
+        window.shell.agentSessionScope = 'page';
+        window.shell.agentActiveSkill = null;
+        window.shell.agentInput.value = '';
+    });
 
     // Keep session activation local while exercising the real iframe message path.
     await page.evaluate(() => {
@@ -162,7 +314,7 @@ try {
     assert.equal(await bar.isVisible(), false, 'all contexts can be removed');
     assert.deepEqual(await page.evaluate(() => window.shell.getAgentCanvasContextSelection()), []);
     assert.deepEqual(errors, []);
-    console.log(`PASS: accumulated multi-object context; deduplication/removal; deselection retention; session isolation; frozen outgoing snapshot; narrow layout. Screenshot: ${temporary}/canvas-context.png`);
+    console.log(`PASS: recent session, fresh page and Skill sessions, canvas/PRD page routing, isolated drafts, accumulated canvas context, frozen outgoing snapshot and narrow layout. Screenshots: ${temporary}`);
 } finally {
     await browser?.close();
     for (const child of children) child.kill();

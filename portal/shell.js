@@ -1,8 +1,9 @@
+import { requestTemplateCreation } from './modules/template-create/index.js';
 import { initSidebarLayout } from './modules/sidebar/layout.js';
 import { editRequest, editScope, verifyPreview } from './modules/copy-edits/index.js';
 import { sessionIndicator, groupSessionsByPage, sessionPageGroupKey } from './agent/session-list.js';
 import { filterPageTree, normalizePageSearch } from './modules/page-search/index.js';
-import { ModelLibrary } from './agent/model-library.js';
+import { ModelLibrary, ownModelOptions } from './agent/model-library.js';
 import { renderModelMenu } from './agent/model-menu.js';
 import { MagpieController, MAGPIE_ID, isMagpie, statusText, applyBindingView, effectiveReasoningConfig } from './agent/magpie.js';
 import { requestPiChoice, flattenPiTree } from './agent/pi-session-dialog.js';
@@ -231,7 +232,7 @@ class DemoShell {
         this.pendingFeedbackItem = null;
 
         this.agentDebugMode = new URLSearchParams(window.location.search).has('agentDebug');
-        this.agentApiBase = 'http://127.0.0.1:8081';
+        this.agentApiBase = `http://${window.location.hostname === 'localhost' ? 'localhost' : '127.0.0.1'}:8081`;
         this.agentApi = new ReadifyAgent.ApiClient({ baseURL: this.agentApiBase });
         this.agentProviderPresets = AGENT_PROVIDER_PRESET_FALLBACK;
         this.agentAvailableSkills = AGENT_SKILL_FALLBACK;
@@ -292,7 +293,7 @@ class DemoShell {
         this.agentTestingConnection = false;
         this.agentFetchingModels = false;
         this.agentAttachments = [];
-        this.agentAttachmentLimit = 4;
+        this.agentAttachmentLimit = 9;
         this.agentAttachmentMaxBytes = 8 * 1024 * 1024;
         this.agentAttachmentDragDepth = 0;
         this._agentImageNoticeResolve = null;
@@ -526,6 +527,7 @@ class DemoShell {
         this.homeTrashCountEl = document.getElementById('homeTrashCount');
         this.projectSearchInput = document.getElementById('projectSearchInput');
         this.templateGridEl = document.getElementById('templateGrid');
+        document.getElementById('createTemplateBtn')?.addEventListener('click', (event) => this.createProductTemplate(event.currentTarget));
         this.templateDeviceFilterEl = document.getElementById('templateDeviceFilter');
         this.mobileTemplateCountEl = document.getElementById('mobileTemplateCount');
         this.webTemplateCountEl = document.getElementById('webTemplateCount');
@@ -2490,6 +2492,15 @@ class DemoShell {
         };
         document.addEventListener('keydown', this.relayCanvasSpaceKey, true);
         document.addEventListener('keyup', this.relayCanvasSpaceKey, true);
+        document.addEventListener('paste', event => {
+            if (event.defaultPrevented || !this.isInfiniteCanvasPage()) return;
+            const target = event.target;
+            if (target instanceof Element && (target.matches('input,textarea,select') || target.isContentEditable)) return;
+            const token = event.clipboardData?.getData('application/x-prota-canvas');
+            if (!token) return;
+            const frame = this.mainIframe;
+            if (frame?.contentDocument && frame.contentWindow?.protaCanvas?.pasteFromClipboard?.(token)) event.preventDefault();
+        });
 
         this.bindPreviewFrameEvents(this.mainIframe);
         this.startShortcutBridgeWatchdog();
@@ -2881,6 +2892,13 @@ class DemoShell {
                 event.preventDefault();
                 event.returnValue = '';
             }
+        });
+        window.addEventListener('pagehide', () => {
+            this.detachAgentSessionStream();
+            this.agentEventStreamAbortController?.abort();
+        });
+        window.addEventListener('pageshow', event => {
+            if (event.persisted && this.agentRunState?.active) this.attachAgentSessionStream();
         });
 
         window.addEventListener('resize', this.handleWindowResize);
@@ -4254,6 +4272,7 @@ class DemoShell {
         if (view === 'projects') {
             this.renderProjectsHome();
         } else if (view === 'templates') {
+            this.templatesData = null;
             this.renderTemplatesHome();
         } else if (view === 'skills') {
             this.renderSkillsHome();
@@ -4279,6 +4298,42 @@ class DemoShell {
         } catch {
             // ignore
         }
+    }
+
+    async createProductTemplate(trigger) {
+        if (this._creatingTemplate) return;
+        this._creatingTemplate = true;
+        try {
+            const draft = await requestTemplateCreation(trigger, this._templateCreationDraft);
+            if (!draft) return;
+            this._templateCreationDraft = draft;
+            const availableSkills = await this.fetchAgentSkills({ includeDisabled: true });
+            const skill = availableSkills.find(item => item.id === 'create-product-template');
+            if (skill) this.agentAvailableSkills = this.agentAvailableSkills.filter(item => item.id !== skill.id).concat(skill);
+            if (!skill || skill.enabled === false) throw new Error('请先在 Skill 中启用“创建产品模板”，并确认 Agent 服务已连接。');
+            if (!await this.ensureAgentImageUploadNotice()) return;
+            const attachments = await Promise.all(draft.files.map(async file => ({
+                id: this.createAgentAttachmentId(), name: file.name, mimeType: file.type,
+                size: file.size, dataUrl: await this.readAgentAttachmentFile(file)
+            })));
+            await this.createAgentSession({ switchTo: true, title: `模板：${draft.name}`, sessionScope: 'global', awaitRefresh: true });
+            this.agentActiveSkill = skill;
+            this.openAgentWorkbench();
+            const message = `请使用 create-product-template Skill，根据上传的产品截图创建可复用模板。\n模板名称：${draft.name}\n适用端：${draft.targetDevice}\n补充要求：${draft.notes || '无'}\n必须交付设计规范、Token、与自带模板一致的独立可交互 Demo 和真实预览截图；Demo 在新页面打开，不能用规范文档、组件色板或弹窗代替，验证后登记到当前工作区模板库。`;
+            this.agentInput.value = message;
+            this.agentAttachments = attachments;
+            this._templateCreationDraft = null;
+            this.renderAgentWorkbench();
+            const creationSession = this.agentSessionId;
+            await this.startAgentRun('skill', { skillId: skill.id, message, attachments, globalContext: true });
+            if (this.agentSessionId === creationSession && this.agentRunState.status === 'succeeded' && this.agentInput.value === message) {
+                this.agentInput.value = '';
+                this.clearAgentAttachments();
+            }
+            this.templatesData = null;
+            await this.renderTemplatesHome();
+        } catch (error) { this.showToast(error.message || '创建模板失败', true); }
+        finally { this._creatingTemplate = false; }
     }
 
     async loadTemplatesData() {
@@ -4559,7 +4614,7 @@ class DemoShell {
         if (!this.templateGridEl) return;
         await this.loadTemplatesData();
         const disabled = new Set(this.templatesData?.disabled || []);
-        const mobileTemplates = (this.templatesData?.templates || []).map((template) => ({
+        const mobileTemplates = (this.templatesData?.templates || []).filter(t => t.targetDevice !== 'web').map((template) => ({
             ...template,
             targetDevice: 'mobile',
             enabled: template.enabled !== false && !disabled.has(template.id)
@@ -4570,7 +4625,7 @@ class DemoShell {
             category: framework.technology || 'Web',
             tags: [framework.technology || 'Web', '框架 Skill'],
             enabled: !disabled.has(framework.id)
-        }));
+        })).concat((this.templatesData?.templates || []).filter(t => t.targetDevice === 'web'));
         if (this.mobileTemplateCountEl) this.mobileTemplateCountEl.textContent = String(mobileTemplates.length);
         if (this.webTemplateCountEl) this.webTemplateCountEl.textContent = String(webTemplates.length);
         const all = this.templateDeviceFilter === 'web' ? webTemplates : mobileTemplates;
@@ -4603,8 +4658,8 @@ class DemoShell {
         filtered.forEach(tpl => {
             const isEnabled = tpl.enabled !== false;
             const isWeb = tpl.targetDevice === 'web';
-            const screenshot = isWeb ? this.getFrameworkScreenshot(tpl) : this.getMobileTemplateScreenshot(tpl);
-            const previewPage = isWeb ? this.getFrameworkPreviewPage(tpl) : this.getMobileTemplatePreviewPage(tpl);
+            const screenshot = tpl.screenshot ? `/${tpl.screenshot}` : isWeb ? this.getFrameworkScreenshot(tpl) : this.getMobileTemplateScreenshot(tpl);
+            const previewPage = tpl.demoPath ? `/${tpl.demoPath}` : isWeb ? this.getFrameworkPreviewPage(tpl) : this.getMobileTemplatePreviewPage(tpl);
             const card = document.createElement('article');
             card.className = `home-card template-card template-card--${isWeb ? 'web' : 'mobile'}${isEnabled ? '' : ' is-disabled'}`;
             card.dataset.templateId = tpl.id;
@@ -4616,7 +4671,7 @@ class DemoShell {
                         ${previewPage ? `<a href="${this.escapeHtml(previewPage)}" target="_blank" rel="noopener" data-template-preview-open="true">打开完整预览</a>` : ''}
                     </div>
                 </div>
-                ${isWeb ? '' : `<button type="button" class="template-card__delete" data-template-delete="${this.escapeHtml(tpl.id)}" title="删除模板" aria-label="删除模板">
+                ${isWeb && !tpl.custom ? '' : `<button type="button" class="template-card__delete" data-template-delete="${this.escapeHtml(tpl.id)}" title="删除模板" aria-label="删除模板">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>
                 </button>`}
                 <div class="template-card__body">
@@ -4663,7 +4718,7 @@ class DemoShell {
                     } else {
                         this.showToast('请先启用该模板再使用', true);
                     }
-                } else if (!isWeb) {
+                } else if (!isWeb || tpl.custom) {
                     this.openTemplateDetail(tpl.id);
                 }
             });
@@ -5041,6 +5096,10 @@ class DemoShell {
         await this.loadTemplatesData();
         const tpl = (this.templatesData?.templates || []).find(t => t.id === templateId);
         if (!tpl) return;
+        if (tpl.custom && tpl.demoPath) {
+            window.open(`/${tpl.demoPath}`, '_blank', 'noopener');
+            return;
+        }
         const p = tpl.preview || {};
         const swatchBg = p.background || '#ffffff';
         const accent = p.accent || '#6366f1';
@@ -5254,11 +5313,13 @@ class DemoShell {
     }
 
     getMobileTemplateScreenshot(tpl) {
+        if (tpl?.screenshot) return `/${tpl.screenshot}`;
         if (!this.hasMobileTemplatePreview(tpl)) return '';
         return `${MOBILE_TEMPLATE_PREVIEW_BASE}/${tpl.id}.png?v=${MOBILE_TEMPLATE_SCREENSHOT_VERSION}`;
     }
 
     getMobileTemplatePreviewPage(tpl) {
+        if (tpl?.demoPath) return `/${tpl.demoPath}`;
         if (!this.hasMobileTemplatePreview(tpl)) return '';
         return `${MOBILE_TEMPLATE_PREVIEW_BASE}/${tpl.id}/index.html`;
     }
@@ -5646,7 +5707,7 @@ class DemoShell {
             : (this.templatesData?.templates || []).find(t => t.id === templateOrId);
         if (!tpl) return null;
         const isWeb = tpl.targetDevice === 'web';
-        const screenshot = isWeb ? this.getFrameworkScreenshot(tpl) : this.getMobileTemplateScreenshot(tpl);
+        const screenshot = tpl.screenshot ? `/${tpl.screenshot}` : isWeb ? this.getFrameworkScreenshot(tpl) : this.getMobileTemplateScreenshot(tpl);
         const projects = (this.projects?.projects || []).filter(p => !p.deleted);
         if (!projects.length) {
             this.showToast('请先新建项目，再使用模板创建页面', true);
@@ -5739,7 +5800,7 @@ class DemoShell {
         }
         const targetProjectId = await this.selectProjectForTemplate(tpl);
         if (!targetProjectId) return;
-        const isWeb = tpl.targetDevice === 'web';
+        const isWeb = tpl.targetDevice === 'web' && !tpl.custom;
         if (isWeb) {
             this.newPageFrameworkId = tpl.id;
             try { window.localStorage.setItem(workspaceStorageKey('readify:pending-framework'), tpl.id); } catch {}
@@ -5900,7 +5961,7 @@ class DemoShell {
                 this.openSkillDetail(skill.id);
             });
             const btn = card.querySelector('[data-skill-apply]');
-            btn?.addEventListener('click', (event) => {
+            btn?.addEventListener('click', async (event) => {
                 event.stopPropagation();
                 if (!isEnabled) {
                     this.showToast('请先启用该 Skill 再应用', true);
@@ -5910,8 +5971,9 @@ class DemoShell {
                     this.clearActiveAgentSkill();
                 } else {
                     const agentSkill = this.getAgentSkill(skill.id);
+                    if (!await this.openFreshAgentWorkbench(skill.label || skill.id)) return;
                     this.agentActiveSkill = agentSkill || skill;
-                    this.renderActiveSkillBar?.();
+                    this.renderAgentWorkbench();
                     this.showToast(`已启用 Skill「${skill.label || skill.id}」`);
                 }
                 this.renderSkillsHome();
@@ -6257,19 +6319,8 @@ class DemoShell {
             this.showToast('请填写以 http(s):// 开头的网址', true);
             return;
         }
-        if (this.agentRunState?.active) {
-            this.showToast('Prota 正在执行任务，请稍后再试。', true);
-            return;
-        }
         this.closeSkillImportModal();
-        this.openAgentWorkbench();
-        const reusableSessionId = this.findReusableAgentSessionId({ sessionScope: 'global' });
-        if (reusableSessionId) {
-            await this.switchAgentSession(reusableSessionId);
-        } else {
-            await this.createAgentSession({ switchTo: true, title: '导入 Skill', sessionScope: 'global' });
-        }
-        await this.applyAgentGlobalContext();
+        if (!await this.openFreshAgentWorkbench('导入 Skill')) return;
         this.agentActiveSkill = null;
         const prompt = `请从这个网址导入 Skill 到 .claude/skills/：${rawUrl}`;
         if (this.agentInput) this.agentInput.value = prompt;
@@ -7079,8 +7130,7 @@ class DemoShell {
         this.activeVersion = version;
         const page = this.projects.pages.find(p => p.id === this.activePageId);
 
-        // Clear feedback items on version switch
-        if (this.feedbackItems.length > 0) {
+        if (!this.agentSessionId && this.feedbackItems.length > 0) {
             this.feedbackItems = [];
             this.renderFeedbackPanel();
         }
@@ -7303,14 +7353,7 @@ class DemoShell {
             : templateId !== 'default' ? 'style' : 'auto';
         this.newPageTargetDevice = 'infinite-canvas';
         this.newPageStyleDropdownOpen = false;
-        this.openAgentWorkbench();
-        const reusableSessionId = this.findReusableAgentSessionId({ sessionScope: 'global' });
-        if (reusableSessionId) {
-            await this.switchAgentSession(reusableSessionId, { awaitRefresh: true });
-        } else {
-            await this.createAgentSession({ switchTo: true, title: '新增页面', sessionScope: 'global', awaitRefresh: true });
-        }
-        await this.applyAgentGlobalContext();
+        if (!await this.openFreshAgentWorkbench('新增页面')) return;
         const skill = this.getAgentSkill('create-new-page');
         if (skill) {
             this.agentActiveSkill = skill;
@@ -7323,36 +7366,32 @@ class DemoShell {
         this.agentInput?.focus();
     }
 
-    async applyAgentGlobalContext() {
-        const globalContext = this.getAgentGlobalContext();
-        try {
-            if (this.agentSessionId) {
-                await this.agentApi.setContext(this.agentSessionId, globalContext);
-            }
-            this.agentSessionContext = {
-                projectId: globalContext.projectId,
-                pageId: '__global__',
-                version: 'workspace',
-                globalContext: true
-            };
-            this.agentSessionScope = 'global';
-        } catch (error) {
-            console.warn('Failed to sync new-page global context:', error);
-        }
-    }
-
     async startNewAgentSessionFlow() {
-        this.openAgentWorkbench();
-        const context = this.getAgentContext();
-        const reusableSessionId = this.findReusableAgentSessionId({ sessionScope: 'page', context });
-        if (reusableSessionId) {
-            await this.switchAgentSession(reusableSessionId);
-        } else {
-            await this.createAgentSession({ switchTo: true, title: '新会话', sessionScope: 'page' });
+        if (this._agentCreatingSession) return;
+        this._agentCreatingSession = true;
+        if (this.agentNewSessionBtn) {
+            this.agentNewSessionBtn.disabled = true;
+            this.agentNewSessionBtn.setAttribute('aria-busy', 'true');
+            this.agentNewSessionBtn.title = '正在创建会话…';
         }
-        this.agentActiveSkill = null;
-        this.renderAgentWorkbench();
-        this.agentInput?.focus();
+        this.openAgentWorkbench();
+        try {
+            const sessionScope = this.currentTopView === 'page' ? 'page' : 'global';
+            await this.createAgentSession({ switchTo: true, title: '新会话', sessionScope, awaitRefresh: true });
+            this.agentActiveSkill = null;
+            this.renderAgentWorkbench();
+            this.agentInput?.focus();
+        } catch (error) {
+            console.warn('Failed to create agent session:', error);
+            this.showToast(`新增会话失败：${error instanceof Error ? error.message : String(error)}`, true);
+        } finally {
+            this._agentCreatingSession = false;
+            if (this.agentNewSessionBtn) {
+                this.agentNewSessionBtn.disabled = false;
+                this.agentNewSessionBtn.removeAttribute('aria-busy');
+                this.agentNewSessionBtn.title = '新增会话';
+            }
+        }
     }
 
     // Browser authorization and setup run directly through the local service.
@@ -7361,6 +7400,7 @@ class DemoShell {
     }
 
     async startPrdGeneration() {
+        if (!await this.openPageAgentWorkbench()) return;
         if (this.agentRunState.active) {
             this.showToast('Prota 正在执行任务，请稍后再生成 PRD。', true);
             return;
@@ -7368,9 +7408,6 @@ class DemoShell {
 
         const skill = this.getAgentSkill('generate-business-prd') || this.getAgentSkill('generate-product-doc');
         this.agentActiveSkill = skill || null;
-        this.openAgentWorkbench();
-
-        await this.ensureAgentSession({ sessionScope: 'page' });
 
         if (this.agentInput) {
             this.agentInput.value = skill?.defaultStarter || '请基于当前页面版本的用户 Prompt、Demo 源码、用户标注、DOM 映射和逐功能原图截图，生成业务视角的 AI-Ready PRD。';
@@ -7767,7 +7804,7 @@ class DemoShell {
             }
             // A partial installation may fail before publishing protaCanvas. Do not require
             // the broken editor to initialize before allowing its resources to be repaired.
-            const healthy = editor?.runtimeVersion >= 63 && editor?.colorControlVersion >= 2 && editor?.previewSyncVersion >= 2 && frame.CanvasConnections?.editorVersion >= 20 && frame.CanvasDomain?.schemaVersion === 2 && frame.CanvasBoardState && frame.CanvasCore && frame.CanvasFlowShapes && frame.CanvasFlowQuickCreate && frame.ProtaCanvasIcons && frame.CanvasMarkdown && frame.CanvasMarkdownEditor && frame.marked
+            const healthy = editor?.runtimeVersion >= 66 && editor?.colorControlVersion >= 2 && editor?.previewSyncVersion >= 2 && frame.CanvasConnections?.editorVersion >= 22 && frame.CanvasDomain?.schemaVersion === 2 && frame.CanvasBoardState && frame.CanvasCore && frame.CanvasFlowShapes && frame.CanvasFlowQuickCreate && frame.ProtaCanvasIcons && frame.CanvasMarkdown && frame.CanvasMarkdownEditor && frame.marked
                 && doc.querySelector('link[href*="styles.css"]')?.sheet;
             if (healthy && !force && !frame.__protaCanvasLegacyEntry) return;
             const key = `${context.projectId}/${context.pageId}/${context.version}`;
@@ -7782,7 +7819,7 @@ class DemoShell {
             if (response.status === 423) { this._canvasUpgradeAttempts.delete(key); retryWhenIdle(); return; }
             if (!response.ok) throw new Error(result.error || '修复失败');
             if (result.deferred) return;
-            if (!result.shellFormat && Number(result.runtimeVersion) < 63) throw new Error('本地服务尚未更新，请重启 Prota 后点击修复重试。');
+            if (!result.shellFormat && Number(result.runtimeVersion) < 66) throw new Error('本地服务尚未更新，请重启 Prota 后点击修复重试。');
             // A service started before an editor update reports the template's version yet copies
             // from its stale file list. Reload only if every script of the installed entry exists.
             const base = `/src/pages/${context.projectId}/${context.pageId}/${context.version}/`;
@@ -7822,26 +7859,26 @@ class DemoShell {
             const currentScope = this._canvasRunScope || this.agentSessionContext;
             const currentMatches = this.agentRunState?.active && samePage(currentScope)
                 && (!ids.size || (currentScope?.canvasSelection || []).some(node => ids.has(node.id)));
-            if (!currentMatches && ids.size) {
-                const running = (this.agentSessionsList || []).find(session => samePage(session)
+            const runningSession = !currentMatches && ids.size
+                ? (this.agentSessionsList || []).find(session => samePage(session)
                     && ['running', 'waiting_approval', 'waiting_user_answer'].includes(session.status)
-                    && (session.canvasTargetIds || []).some(id => ids.has(id)));
-                if (running) await this.switchAgentSession(running.id, { awaitRefresh: true });
-                else if (this.agentRunState?.active) await this.createAgentSession({ switchTo: true, sessionScope: 'page', awaitRefresh: true });
-            }
+                    && (session.canvasTargetIds || []).some(id => ids.has(id)))
+                : null;
+            const sessionId = await this.openPageAgentWorkbench({ context, runningSession });
+            if (!sessionId) return;
             if (!this.agentRunState?.active) {
                 const previous = samePage(this.agentSessionContext) ? this.getAgentCanvasContextSelection() : [];
                 const merged = new Map(previous.map(node => [node.id, node]));
                 for (const node of context.canvasSelection || []) merged.set(node.id, node);
                 if (merged.size > 100) throw new Error('一个会话最多关联 100 个画布对象，请先移除部分上下文。');
                 context = { ...context, canvasSelection: [...merged.values()] };
-                if (this.agentSessionId) await this.agentApi.setContext(this.agentSessionId, context);
                 this.setAgentCanvasContextSelection(context, context.canvasSelection);
                 this.agentSessionContext = context;
                 this.agentSessionScope = 'page';
                 this.agentActiveSkill = null;
+                await this.agentApi.setContext(sessionId, context);
+                if (sessionId !== this.agentSessionId) return;
             }
-            this.openAgentWorkbench();
             this.updateAgentContextLabel();
             if (adaptBoardState && this.agentInput && !this.agentRunState?.active) {
                 const request = '为选中画板适配固定状态。先读当前版本 README.md 的「画板固定状态」契约，实现 window.ProtaBoardState = { version: 1, capture(), restore(data) }。覆盖页面、弹窗、标签、表单和演示数据；恢复只还原状态，不重放点击、提交或请求。保留现有交互和其他画板，不自动固定状态。';
@@ -12320,7 +12357,7 @@ class DemoShell {
         };
     }
 
-    addFeedbackFromAnnotation() {
+    async addFeedbackFromAnnotation() {
         if (!this.annotationPanel) return;
         const description = this.annotationPanel.querySelector('.annotation-dialog__textarea').value.trim();
         if (!description) {
@@ -12330,8 +12367,10 @@ class DemoShell {
         if (!this.pendingAnnotation) return;
 
         const { selector, meta, target } = this.pendingAnnotation;
+        const pending = this.pendingAnnotation;
         const elementContext = this.captureElementContext(selector, meta, target);
 
+        if (!await this.openPageAgentWorkbench() || this.pendingAnnotation !== pending) return;
         this.feedbackItems.push({
             selector,
             meta,
@@ -12342,7 +12381,6 @@ class DemoShell {
         });
 
         this.cancelAnnotation();
-        this.openAgentWorkbench();
         this.renderFeedbackPanel();
         this.showToast('反馈已添加，可继续选择其他元素');
     }
@@ -12498,7 +12536,7 @@ class DemoShell {
         const requestId = ++this._agentSessionListRequestId;
         this.agentSessionListLoading = true;
         const targetCount = reset && query === (this._agentSessionListQuery || '')
-            ? Math.max(this.agentSessionPageSize, this.agentSessionsList.length)
+            ? Math.max(this.agentSessionPageSize, this.agentSessionsList.filter(session => session.hasHistory !== false).length)
             : this.agentSessionPageSize;
         let cursor = reset ? '' : (this.agentSessionNextCursor || '');
         let hasMore = false;
@@ -12519,6 +12557,11 @@ class DemoShell {
                 if (hasMore && nextCursor === cursor) throw new Error('Session pagination cursor did not advance');
                 cursor = nextCursor;
             } while (hasMore && incoming.size < targetCount);
+            // A refresh started before creation may not contain the new session yet.
+            const current = this.agentSessionsList.find(session => session.id === this.agentSessionId);
+            if (!query && current && current.hasHistory === false && !incoming.has(current.id)) {
+                incoming.set(current.id, current);
+            }
             if (reset) {
                 this.agentSessionsList = [...incoming.values()];
             } else {
@@ -12587,9 +12630,11 @@ class DemoShell {
         }));
     }
 
-    refreshAgentSessionsSoon() {
-        this.loadAgentSessions()
-            .then(() => this.renderAgentWorkbench())
+    refreshAgentSessionsSoon({ afterPending = false } = {}) {
+        // A list request started before the first run may still omit the session.
+        const pending = afterPending ? this._agentSessionListTask?.promise : null;
+        const load = pending ? pending.then(() => this.loadAgentSessions()) : this.loadAgentSessions();
+        load.then(() => this.renderAgentWorkbench())
             .catch(() => {});
     }
 
@@ -12827,6 +12872,7 @@ class DemoShell {
         }
 
         target.enabledModels = target.model ? [target.model] : [];
+        target.modelOptionsById = {};
 
         // Auto-fill form fields
         if (this.agentProviderNameInput) this.agentProviderNameInput.value = target.label || '';
@@ -12867,19 +12913,20 @@ class DemoShell {
         this.unifiedSettings?.markSaved('models');
     }
 
-    async activateProvider(id = this.selectedProviderId, { silent = false, confirmed = false, model } = {}) {
+    async activateProvider(id = this.selectedProviderId, { silent = false, confirmed = false, model, allowUnlisted = false } = {}) {
         if (this._agentReasoningSaving || this._agentModelSwitching || this.agentRunState.active) return;
-        if (!confirmed && this.unifiedSettings?.guardModels(() => this.activateProvider(id, { silent, confirmed: true, model }))) return;
+        if (!confirmed && this.unifiedSettings?.guardModels(() => this.activateProvider(id, { silent, confirmed: true, model, allowUnlisted }))) return;
         if (id === MAGPIE_ID) {
             const provider = this.agentProviderStore.providers.find(isMagpie);
-            const modelId = provider?.enabledModels?.[0] || this.magpieClient?.state.defaultModel;
+            const modelId = model || provider?.pinnedModelId || provider?.enabledModels?.[0] || this.magpieClient?.state.defaultModel;
             return this.magpieClient?.choose('pinned', modelId);
         }
         const provider = this.agentProviderStore?.providers.find(p => p.id === id);
         if (!provider) return false;
         const candidate = structuredClone(provider);
         if (model) {
-            if (!this.agentProviderStore.getEnabledModels(provider).includes(model)) return false;
+            if (!allowUnlisted && !this.agentProviderStore.getEnabledModels(provider).includes(model)) return false;
+            if (allowUnlisted) candidate.models = [...new Set([...(candidate.models || []), model])];
             candidate.model = model;
         }
         if (getReasoningSelection(candidate).value === 'default') {
@@ -12888,20 +12935,23 @@ class DemoShell {
         }
         this._agentModelSwitching = true; this.renderModelLabel();
         try {
-            if (this.agentSessionId) {
-                const result = await this.agentApi.setProvider(this.agentSessionId, this.agentProviderStore.buildConfig(candidate));
-                applyBindingView(this, result);
-                this.agentSessionProviderConfig = result.providerConfig;
+            const sessionId = this.agentSessionId;
+            if (sessionId) {
+                const result = await this.agentApi.setProvider(sessionId, this.agentProviderStore.buildConfig(candidate));
+                if (sessionId === this.agentSessionId) {
+                    applyBindingView(this, result);
+                    this.agentSessionProviderConfig = result.providerConfig;
+                }
             }
             Object.assign(provider, candidate);
             this.closeAgentInlineDropdowns();
             this.agentProviderStore.activateProvider(id);
-            this.persistProviders();
+            const saved = await this.persistAgentModelPreference();
             this.newProviderDraft = null; this.editProviderDraft = null;
             this.unifiedSettings?.userTouched.delete('models'); this.clearAgentStatusResults();
             this.syncAgentProviderStoreState(); this.agentConfig = this.buildAgentConfigFromActiveProvider();
             this.syncAgentConfigForm(); this.renderAgentWorkbench(); this.unifiedSettings?.markSaved('models');
-            if (!silent) this.showToast(`已切换为 ${provider.model}`);
+            if (!silent && saved) this.showToast(`已切换为 ${provider.model}`);
             return true;
         } catch (error) { this.showToast(error.message || '模型切换失败，保留原选择。', true); return false; }
         finally { this._agentModelSwitching = false; this.renderModelLabel(); this.renderAgentReasoning(); }
@@ -12911,10 +12961,12 @@ class DemoShell {
         if (isMagpie(this.getSelectedProvider())) return this.magpieClient?.saveModels();
         if (this._agentProviderSaving || !this.agentProviderPersistenceReady) return false;
         const selected = this.getSelectedProvider();
-        if (!selected) return false;
+        if (!selected || this.unifiedSettings?.connections.validate() === false || this.providerModelLibrary?.validateOptions() === false) return false;
         const sdkOptions = this.parseAgentSdkOptions({ showError: true });
         if (!sdkOptions) return false;
         const creatingProvider = Boolean(this.newProviderDraft);
+        const customId = creatingProvider && this.unifiedSettings?.connections.mode === 'custom'
+            ? this.unifiedSettings.connections.providerId.value.trim() : '';
         const previousProviderState = structuredClone(this.agentProviderStore?.exportState());
         const previousEditDraft = this.editProviderDraft ? structuredClone(this.editProviderDraft) : null;
         const previousDraft = this.newProviderDraft ? structuredClone(this.newProviderDraft) : null;
@@ -12924,7 +12976,8 @@ class DemoShell {
             models: [...(selected.models || [])],
             enabledModels: this.agentProviderStore.getEnabledModels(selected),
             endpointCandidates: [...(selected.endpointCandidates || [])],
-            label: this.agentProviderNameInput?.value.trim() || selected.label || '自定义供应商',
+            modelOptionsById: structuredClone(selected.modelOptionsById || {}),
+            label: this.agentProviderNameInput?.value.trim() || customId || selected.label || '自定义供应商',
             apiType: this.agentApiTypeInput?.value || selected.apiType || 'anthropic-messages',
             model: this.getAgentModelFormValue(),
             baseURL: this.agentBaseUrlInput?.value.trim() || selected.baseURL || '',
@@ -12937,7 +12990,7 @@ class DemoShell {
             const presetId = presetVal !== '__custom__' ? (presetVal || null) : null;
             const preset = presetId ? this.getAgentPreset(presetId) : null;
             const newProvider = {
-                id: this.agentProviderStore?.createProviderInstanceId(),
+                id: customId || this.agentProviderStore?.createProviderInstanceId(),
                 label: fields.label,
                 presetId: presetId || null,
                 apiType: fields.apiType,
@@ -12947,6 +13000,7 @@ class DemoShell {
                 sdkOptions: { ...fields.sdkOptions },
                 models: [...fields.models],
                 enabledModels: [...fields.enabledModels],
+                modelOptionsById: fields.modelOptionsById,
                 endpointCandidates: [...(preset?.endpointCandidates || (fields.baseURL ? [fields.baseURL] : []))],
                 createdAt: Date.now(),
                 updatedAt: Date.now()
@@ -12975,7 +13029,11 @@ class DemoShell {
             this._agentProviderPersistTimer = null;
             await this.persistAgentProviderConfig();
             this.unifiedSettings?.markSaved('models', true);
-            this.showToast(creatingProvider ? '已成功创建并保存供应商' : '供应商配置已保存');
+            if (this.unifiedSettings?.connections.editing) {
+                this.unifiedSettings.connections.editingId = this.selectedProviderId;
+                this.unifiedSettings.connections.showOverview(true);
+            }
+            this.showToast(creatingProvider ? '已添加服务商' : '供应商配置已保存');
             return true;
         } catch (error) {
             this.newProviderDraft = previousDraft;
@@ -12983,6 +13041,7 @@ class DemoShell {
             this.agentProviderStore?.replaceState(previousProviderState);
             this.syncAgentProviderStoreState();
             this.agentConfig = this.buildAgentConfigFromActiveProvider();
+            if (creatingProvider) this.syncAgentConfigForm();
             window.clearTimeout(this._agentProviderPersistTimer);
             this._agentProviderPersistTimer = null;
             console.error('Failed to save provider config:', error);
@@ -13333,12 +13392,12 @@ class DemoShell {
 
     isAgentGlobalRun(kind = '', payload = {}) {
         if (payload.globalContext || payload.sessionScope === 'global') return true;
-        if (kind === 'skill') return Boolean(this.getAgentSkill(payload.skillId)?.globalContext);
+        if (kind === 'skill') return this.agentSessionScope === 'global' || Boolean(this.getAgentSkill(payload.skillId)?.globalContext);
         if (kind === 'command') {
             const command = this.getAgentCommand(payload.commandId);
             return Boolean(command?.skillId && this.getAgentSkill(command.skillId)?.globalContext);
         }
-        return this.agentSessionScope === 'global';
+        return this.agentSessionId ? this.agentSessionScope === 'global' : this.currentTopView !== 'page';
     }
 
     getAgentStorageKey(key) {
@@ -13643,15 +13702,16 @@ class DemoShell {
             provider === this.newProviderDraft || provider.id === this.selectedProviderId
         );
         const sdkOptions = useFormValues ? this.parseAgentSdkOptions({ showError: false }) : null;
+        const model = useFormValues ? this.getAgentModelFormValue() : provider.model || '';
         return {
             provider: provider.presetId || provider.id,
             providerId: provider.id,
             apiType: (useFormValues ? this.agentApiTypeInput?.value : '') || provider.apiType || 'anthropic-messages',
-            model: useFormValues ? (this.getAgentModelFormValue() || '') : (provider.model || ''),
+            model,
             baseURL: useFormValues ? (this.agentBaseUrlInput?.value.trim() || '') : (provider.baseURL || ''),
-            apiKey: useFormValues ? (this.agentApiKeyInput?.value.trim() || '') : (provider.apiKey || ''),
+            apiKey: (useFormValues ? this.agentApiKeyInput?.value.trim() : '') || provider.apiKey || '',
             sdkOptions: (useFormValues ? sdkOptions : null) || provider.sdkOptions || {},
-            modelCapabilities: provider.modelCapabilities || {},
+            modelCapabilities: { ...provider.modelCapabilities, ...ownModelOptions(provider.modelOptionsById, model) },
             endpointCandidates: this.getMergedAgentEndpointCandidates(provider)
         };
     }
@@ -13674,6 +13734,27 @@ class DemoShell {
         if (!this.providerModelLibrary) this.providerModelLibrary = new ModelLibrary(host, {
             escape: value => this.escapeHtml(value), allowCustom: true,
             onFetch: () => this.fetchAgentModels(),
+            onOptionsChange: (id, options) => {
+                const provider = this.getSelectedProvider();
+                if (!provider) return;
+                provider.modelOptionsById = { ...provider.modelOptionsById, [id]: options };
+                if (!Object.keys(options).length) delete provider.modelOptionsById[id];
+                this.renderAgentModelPicker(provider);
+                this.unifiedSettings?.userTouched.add('models');
+                this.unifiedSettings?.refreshDirty();
+            },
+            onRestoreDefaults: () => {
+                const provider = this.getSelectedProvider();
+                const preset = this.getAgentPreset(provider?.presetId);
+                if (!preset || !provider) return;
+                provider.models = [...(preset.models || [])];
+                provider.enabledModels = preset.defaultModel ? [preset.defaultModel] : [];
+                provider.model = preset.defaultModel || '';
+                provider.modelOptionsById = {};
+                this.renderAgentModelPicker(provider);
+                this.unifiedSettings?.userTouched.add('models');
+                this.unifiedSettings?.refreshDirty();
+            },
             onChange: (ids, catalog) => {
                 const provider = this.getSelectedProvider();
                 if (!provider) return;
@@ -13682,12 +13763,14 @@ class DemoShell {
                 if (!ids.includes(provider.model)) provider.model = ids[0] || '';
                 this.agentModelInput.innerHTML = `<option value="${this.escapeHtml(provider.model)}">${this.escapeHtml(provider.model)}</option>`;
                 this.handleAgentConfigInput();
+                this.renderAgentModelPicker(provider);
                 this.unifiedSettings?.userTouched.add('models');
                 this.unifiedSettings?.refreshDirty();
             }
         });
         this.providerModelLibrary.update({ key: selected?.id,
-            catalog: options.map(id => ({ id, name: id })), selected: enabled,
+            catalog: options.map(id => ({ id, name: ownModelOptions(selected?.modelOptionsById, id).name || id })), selected: enabled,
+            optionsById: selected?.modelOptionsById, canRestore: !!selected?.presetId,
             disabled: this.agentRunState.active || this.agentTestingConnection });
     }
 
@@ -13755,7 +13838,19 @@ class DemoShell {
         }
 
         if (this.agentProviderNameInput) this.agentProviderNameInput.value = selected.label || '';
-        if (this.agentApiTypeInput) this.agentApiTypeInput.value = selected.apiType || this.getAgentPreset(selected.presetId)?.apiType || 'anthropic-messages';
+        if (this.agentApiTypeInput) {
+            const protocol = selected.apiType || this.getAgentPreset(selected.presetId)?.apiType || 'anthropic-messages';
+            const input = this.agentApiTypeInput;
+            if (input instanceof HTMLSelectElement) {
+                input.querySelector('[data-legacy-protocol]')?.remove();
+                if (![...input.options].some(option => option.value === protocol)) {
+                    const option = new Option(protocol, protocol);
+                    option.dataset.legacyProtocol = '';
+                    input.add(option);
+                }
+            }
+            input.value = protocol;
+        }
         document.getElementById('providerEditorName').textContent = selected.label || '新服务商';
         document.getElementById('providerEditorType').textContent = this.newProviderDraft ? '连接模型服务' : 'API 连接';
         const connection = document.getElementById('providerConnectionSettings');
@@ -13768,7 +13863,7 @@ class DemoShell {
         document.getElementById('providerConnectionSummary').textContent = hostname;
         this.renderAgentModelPicker(selected);
         if (this.agentBaseUrlInput) this.agentBaseUrlInput.value = selected.baseURL || '';
-        if (this.agentApiKeyInput) this.agentApiKeyInput.value = selected.apiKey || '';
+        if (this.agentApiKeyInput) this.agentApiKeyInput.value = this.unifiedSettings?.connections.formKey(selected) ?? selected.apiKey ?? '';
         if (this.agentSdkOptionsInput) this.agentSdkOptionsInput.value = this.stringifyAgentSdkOptions(selected.sdkOptions || {});
         this.parseAgentSdkOptions({ showError: false });
         if (this.agentEndpointOptions) {
@@ -13816,7 +13911,8 @@ class DemoShell {
             apiType: this.agentApiTypeInput?.value || selected.apiType || 'anthropic-messages',
             model: this.getAgentModelFormValue(),
             baseURL: this.agentBaseUrlInput?.value.trim() || '',
-            apiKey: this.agentApiKeyInput?.value.trim() || '',
+            apiKey: this.agentApiKeyInput?.value.trim() || (!this.newProviderDraft && this.unifiedSettings
+                ? this.agentProviderStore?.providers.find(provider => provider.id === selected.id)?.apiKey || '' : ''),
             sdkOptions: sdkOptions || selected.sdkOptions || {},
             enabledModels: this.agentProviderStore.getEnabledModels(selected)
         };
@@ -13984,13 +14080,30 @@ class DemoShell {
         }, 250);
     }
 
+    async persistAgentModelPreference() {
+        this.persistProviders();
+        try {
+            if (await this.persistAgentProviderConfig()) return true;
+        } catch (error) {
+            console.warn('Failed to persist model preference:', error);
+        }
+        this.showToast('模型已切换。新会话的默认模型保存失败，请重新选择一次。', true);
+        return false;
+    }
+
     async persistAgentProviderConfig() {
         if (!this.agentProviderPersistenceReady) return false;
-        const response = await fetch('/api/agent-provider-config', {
+        window.clearTimeout(this._agentProviderPersistTimer);
+        this._agentProviderPersistTimer = null;
+        const body = JSON.stringify(this.agentProviderStore?.exportState() || {});
+        const previous = this._agentProviderPersistRequest || Promise.resolve();
+        const request = previous.catch(() => {}).then(() => fetch('/api/agent-provider-config', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(this.agentProviderStore?.exportState() || {})
-        });
+            body
+        }));
+        this._agentProviderPersistRequest = request;
+        const response = await request;
         if (!response.ok) {
             throw new Error(await response.text() || `Provider config save failed: ${response.status}`);
         }
@@ -13998,19 +14111,17 @@ class DemoShell {
     }
 
     async handleNewAgentSessionClick() {
-        if (this._agentCreatingSession) return;
-        this._agentCreatingSession = true;
+        return this.startNewAgentSessionFlow();
+    }
+
+    async openFreshAgentWorkbench(title) {
         try {
-            const sessionScope = this.currentTopView === 'page' ? 'page' : 'global';
-            const reusableSessionId = this.findReusableAgentSessionId({ sessionScope, context: sessionScope === 'page' ? this.getAgentContext() : null });
-            if (reusableSessionId) {
-                await this.switchAgentSession(reusableSessionId);
-            } else {
-                await this.createAgentSession({ switchTo: true, sessionScope });
-            }
-            this.renderAgentWorkbench();
-        } finally {
-            this._agentCreatingSession = false;
+            const id = await this.createAgentSession({ title, sessionScope: 'global', awaitRefresh: true });
+            this.openAgentWorkbench();
+            return id;
+        } catch (error) {
+            this.showToast(`打开 Prota 失败：${error.message}`, true);
+            return null;
         }
     }
 
@@ -14046,97 +14157,86 @@ class DemoShell {
         }
     }
 
+    async getLatestAgentSession() {
+        // The gateway orders all non-archived sessions by activity time.
+        const { sessions } = await this.agentApi.listSessions({ limit: 1, includeDrafts: true });
+        return sessions?.[0] || null;
+    }
+
     async toggleAgentWorkbenchFromEntry() {
         if (this.agentWorkbenchOpen) {
             this.closeAgentWorkbench();
             return;
         }
-        const rememberedSessionId = this.readAgentStorage('session-id', null);
-        this.openAgentWorkbench();
-        await this.ensureEntryAgentSession(rememberedSessionId);
-    }
-
-    // 由左侧 Prota 入口唤起时决定会话作用域：
-    // - 处于某个页面（page 视图）内 → 关联当前页面（page 作用域）
-    // - 处于项目外层（项目/Skill/模板 首页）→ 不关联任何页面（global 作用域）
-    async ensureEntryAgentSession(rememberedSessionId = null) {
         if (this._agentEntrySessionResolving) return;
         this._agentEntrySessionResolving = true;
+        const view = this.currentTopView;
+        const outsideProject = view !== 'page';
+        const projectId = outsideProject ? null : this.activeProjectId;
+        const matchesEnvironment = session => {
+            if (!session?.id || session.archived) return false;
+            const globalScope = session.sessionScope === 'global' || session.pageId === '__global__';
+            if (outsideProject) return globalScope && session.createdOutsideProject === true;
+            return !globalScope && Boolean(projectId) && session.projectId === projectId;
+        };
         try {
-            await this.loadAgentSessions({ prewarm: false });
+            let usingCache = false;
+            const latest = await this.getLatestAgentSession().catch(error => {
+                const cached = this.getCachedAgentSessionList().find(session => !session.archived);
+                if (!matchesEnvironment(cached)) throw error;
+                usingCache = true;
+                return cached;
+            });
+            if (view !== this.currentTopView || (projectId && projectId !== this.activeProjectId) || this.agentWorkbenchOpen) return;
 
-            if (this.currentTopView !== 'page') {
-                // 项目外层：使用全局会话，不绑定页面
-                const reusableSessionId = this.findReusableAgentSessionId({ sessionScope: 'global' });
-                if (reusableSessionId) {
-                    await this.switchAgentSession(reusableSessionId, { skipListReload: true, forceRefresh: true, awaitRefresh: true });
-                } else {
-                    await this.createAgentSession({ switchTo: true, title: 'Prota', sessionScope: 'global' });
-                }
-                await this.applyAgentGlobalContext();
+            if (matchesEnvironment(latest)) {
+                await this.switchAgentSession(latest.id, { awaitRefresh: true, skipListReload: usingCache, sessionRecord: latest });
             } else {
-                // 页面内：关联当前页面
-                const currentContext = this.getAgentContext();
-                const rememberedSession = await this.getRememberedAgentSessionRecord(rememberedSessionId);
-                if (rememberedSession && this.doesAgentSessionMatchContext(rememberedSession, currentContext)) {
-                    await this.switchAgentSession(rememberedSession.id, { skipListReload: true, forceRefresh: true, awaitRefresh: true });
-                } else {
-                    await this.createAgentSession({ switchTo: true, title: '新会话', sessionScope: 'page' });
-                }
+                const sessionScope = projectId && this.getPageRecord() ? 'page' : 'global';
+                await this.createAgentSession({ title: '新会话', sessionScope, awaitRefresh: true });
             }
-
-            this.agentActiveSkill = null;
-            this.renderAgentWorkbench();
-            this.agentInput?.focus();
+            this.openAgentWorkbench();
+            if (usingCache) this.showToast('暂时无法刷新最近会话，已打开本地会话。', true);
         } catch (error) {
-            console.warn('Failed to resolve entry agent session:', error);
-            this.showToast(`打开 Prota 失败: ${error instanceof Error ? error.message : String(error)}`, true);
+            this.showToast(`打开 Prota 失败：${error.message}`, true);
         } finally {
             this._agentEntrySessionResolving = false;
         }
     }
 
-    async getRememberedAgentSessionRecord(rememberedSessionId = null) {
-        rememberedSessionId = rememberedSessionId || this.readAgentStorage('session-id', null);
-        if (!rememberedSessionId) return null;
-
-        const listSession = (this.agentSessionsList || []).find((session) => (
-            session?.id === rememberedSessionId && !session.archived
-        ));
-        if (listSession) return listSession;
-
-        const cached = this.getCachedAgentSessionHistory(rememberedSessionId);
-        if (cached) return this.createAgentSessionRecordFromHistory(cached, rememberedSessionId);
-
+    async openPageAgentWorkbench({ context = this.getAgentContext(), runningSession = null } = {}) {
         try {
-            const history = await this.agentApi.getSessionHistory(rememberedSessionId);
-            this.cacheAgentSessionHistory(rememberedSessionId, history);
-            return this.createAgentSessionRecordFromHistory(history, rememberedSessionId);
+            const view = this.currentTopView;
+            const current = { ...this.agentSessionContext, id: this.agentSessionId, sessionScope: this.agentSessionScope };
+            const matches = session => this.doesAgentSessionMatchContext(session, context);
+            const session = runningSession || (this.agentWorkbenchOpen && matches(current)
+                ? current
+                : await this.getLatestAgentSession());
+
+            const visible = this.getAgentContext();
+            if (view !== this.currentTopView || visible.projectId !== context.projectId
+                || visible.pageId !== context.pageId || visible.version !== context.version) return null;
+            let id;
+            if (matches(session)) {
+                id = session.id;
+                if (id !== this.agentSessionId || this.agentTimelineLoading || !matches(current)) {
+                    await this.switchAgentSession(id, { awaitRefresh: true, sessionRecord: session });
+                }
+            } else {
+                id = await this.createAgentSession({ sessionScope: 'page', context, awaitRefresh: true });
+            }
+            if (id !== this.agentSessionId) return null;
+            this.openAgentWorkbench();
+            return id;
         } catch (error) {
-            console.warn('Failed to load remembered agent session:', error);
+            this.showToast(`打开 Prota 失败：${error.message}`, true);
             return null;
         }
     }
 
-    createAgentSessionRecordFromHistory(history = {}, fallbackSessionId = '') {
-        const context = history.context || {};
-        const sessionScope = history.sessionScope || (context.globalContext || context.pageId === '__global__' ? 'global' : 'page');
-        const resolved = sessionScope === 'global'
-            ? null
-            : this.resolvePageProject(context.pageId, context.version, context.projectId);
-        return {
-            id: history.sessionId || fallbackSessionId,
-            sessionScope,
-            projectId: resolved?.project?.id || context.projectId || this.activeProjectId || 'readify',
-            pageId: resolved?.page?.id || context.pageId,
-            version: context.version,
-            archived: false
-        };
-    }
-
     doesAgentSessionMatchContext(session = {}, context = {}) {
         if (!session?.id || session.archived) return false;
-        if ((session.sessionScope || 'page') === 'global' || session.pageId === '__global__') return false;
+        if (session.sessionScope === 'global' || session.globalContext || session.pageId === '__global__') return false;
         if (session.pageId !== context.pageId || session.version !== context.version) return false;
         const sessionProjectId = this.resolvePageProject(session.pageId, session.version, session.projectId)?.project?.id
             || session.projectId
@@ -14416,10 +14516,6 @@ class DemoShell {
     }
 
     setAgentPrdContext(type, name, content) {
-        if (this.agentRunState?.active) {
-            this.showToast('Prota 正在执行任务，结束后再添加 PRD 上下文。', true);
-            return;
-        }
         this.agentPrdContext = { type, name, content };
         this.renderAgentPrdContext();
         this.renderAgentControls();
@@ -14673,14 +14769,22 @@ class DemoShell {
         void this.executeSlashCommandById(selectedCommand.id);
     }
 
-    selectAgentSkill(skillId) {
+    async selectAgentSkill(skillId) {
         const skill = this.getAgentSkill(skillId);
         if (!skill) return;
+        if (!await this.openAgentWorkbenchForSkill(skill)) return;
         if (skill.id === 'create-new-page' && this.agentActiveSkill?.id !== skill.id) this.setNewPageTargetDevice('infinite-canvas', { syncPrompt: false });
         this.agentActiveSkill = skill;
         this.agentSkillMenuOpen = false;
         this.renderAgentWorkbench();
         this.agentInput?.focus();
+    }
+
+    openAgentWorkbenchForSkill(skill) {
+        if (skill.globalContext || skill.id === 'create-new-page' || this.currentTopView !== 'page') {
+            return this.openFreshAgentWorkbench(skill.label || skill.id);
+        }
+        return this.openPageAgentWorkbench();
     }
 
     clearActiveAgentSkill() {
@@ -14733,7 +14837,8 @@ class DemoShell {
             this.agentRunTimer.textContent = this.formatAgentDuration();
         }
 
-        if (this.agentConfigModal) {
+        // Unified settings mounts this element as an inline provider editor and owns its visibility.
+        if (this.agentConfigModal && !this.unifiedSettings) {
             this.agentConfigModal.hidden = !this.agentConfigModalOpen;
         }
 
@@ -14937,13 +15042,14 @@ class DemoShell {
     renderModelLabel() {
         if (!this.agentModelLabel) return;
         const view = this.agentModelView, active = this.getActiveProvider(), effective = view?.effectiveModel;
-        this.agentModelLabel.textContent = this._agentModelSwitching ? '切换中…' : effective?.name || effective?.modelId || (isMagpie(active) ? this.magpieClient?.state.defaultModel || 'Magpie' : active?.model || active?.label || '--');
+        this.agentModelLabel.textContent = this._agentModelSwitching ? '切换中…' : effective?.name || effective?.modelId || (isMagpie(active) ? active.pinnedModelId || this.magpieClient?.state.defaultModel || 'Magpie' : active?.model || active?.label || '--');
         if (this.agentModelToggle) {
             this.agentModelToggle.title = [effective?.name || effective?.modelId || active?.model, effective?.source === 'magpie' ? 'Magpie' : active?.label,
                 view?.pendingModelChange ? `Magpie 已改为 ${view.pendingModelChange.modelId} · 下轮生效` : '',
                 view?.modelBindingError ? 'Magpie 不可用，请重新连接或选择其他服务商' : ''].filter(Boolean).join(' · ');
             this.agentModelToggle.disabled = Boolean(this._agentModelSwitching || this._agentReasoningSaving);
         }
+        if (this.unifiedSettings?.tab === 'models' && !this.unifiedSettings.root.hidden) this.unifiedSettings.connections?.render();
     }
 
     async refreshModelMenu() {
@@ -15286,11 +15392,7 @@ class DemoShell {
 
     getFilteredAgentSessions() {
         const query = (this.agentSessionSearch || '').trim().toLowerCase();
-        const items = (this.agentSessionsList || []).filter((session) => {
-            if (session.archived) return false;
-            if (this.isEmptyAgentSessionListItem(session)) return false;
-            return true;
-        });
+        const items = (this.agentSessionsList || []).filter(session => !session.archived && session.hasHistory !== false);
         const filtered = !query ? items : items.filter((session) => {
             const haystacks = [
                 session.title,
@@ -15305,18 +15407,6 @@ class DemoShell {
             const rightTime = new Date((this.agentSessionSort === 'created' ? right.createdAt : right.updatedAt) || right.createdAt || 0).getTime();
             return rightTime - leftTime;
         });
-    }
-
-    isEmptyAgentSessionListItem(session = {}) {
-        if (session.hasHistory !== false) return false;
-        const title = String(session.title || '').trim();
-        const summary = String(session.lastSummary || '').trim();
-        const genericTitle = !title || title === '新会话' || title === '新增页面';
-        const placeholderSummary = !summary
-            || summary === '尚未建立会话'
-            || summary === '已连接，等待新的任务。'
-            || summary === '已连接，等待新的任务';
-        return genericTitle && placeholderSummary;
     }
 
     groupAgentSessions(items) {
@@ -15402,7 +15492,7 @@ class DemoShell {
             this._agentSessionListHtml = null;
             this.agentSessionList.innerHTML = this.agentSessionListLoading
                 ? '<div class="agent-session-list__status">正在加载历史对话…</div>'
-                : this.agentSessionSearch ? '<div class="agent-session-list__empty">没有找到相关对话</div>' : '<div class="agent-session-list__empty">还没有历史对话。点击“新建会话”，或者直接发送消息，Prota 会自动为你创建新会话。</div>';
+                : this.agentSessionSearch ? '<div class="agent-session-list__empty">没有找到相关对话</div>' : '<div class="agent-session-list__empty">发送第一条消息后，会话会显示在这里。</div>';
             return;
         }
         const byPage = this.agentSessionGroupMode === 'page';
@@ -17836,17 +17926,9 @@ class DemoShell {
     async applyAgentModelChoice(model) {
         const nextModel = String(model || '').trim();
         if (!nextModel) return;
-        const active = this.getActiveProvider();
-        if (active) {
-            active.model = nextModel;
-            active.models = Array.from(new Set([...(active.models || []), nextModel])).filter(Boolean);
-        }
-        this.agentConfig = this.buildAgentConfigFromActiveProvider();
-        this.persistProviders();
-        this.syncAgentConfigForm();
-        await this.updateSdkAgentModel(nextModel);
-        this.showToast(`当前会话模型已切换为 ${nextModel}`);
-        this.renderAgentWorkbench();
+        const binding = this.agentModelView?.providerBinding;
+        const providerId = binding?.kind === 'magpie' ? MAGPIE_ID : binding?.providerId || this.activeProviderId;
+        return this.activateProvider(providerId, { model: nextModel, allowUnlisted: true });
     }
 
     async applyAgentProviderChoice(providerId) {
@@ -18165,10 +18247,12 @@ class DemoShell {
                 lastError: null,
                 lastSummary: null
             };
-            this.refreshAgentSessionsSoon();
+            this.refreshAgentSessionsSoon({ afterPending: true });
         }
 
         if (eventName === 'run_finished') {
+            this.templatesData = null;
+            if (this.currentTopView === 'templates') void this.renderTemplatesHome();
             this.agentPendingApproval = null;
             this.agentPendingQuestion = null;
             this.agentActiveSkill = null;
@@ -18202,7 +18286,7 @@ class DemoShell {
                 stageMessage: payload.reason || '任务失败',
                 lastError: payload.reason || '任务失败'
             };
-            this.refreshAgentSessionsSoon();
+            this.refreshAgentSessionsSoon({ afterPending: true });
             this.cacheCurrentAgentSession();
         }
 
@@ -18358,6 +18442,10 @@ class DemoShell {
                 boundaryIndex = buffer.indexOf('\n\n');
             }
 
+            // Session subscriptions outlive a run on the server. Release the
+            // browser connection when the run has settled, including idle snapshots.
+            if (persistent && !this.agentRunState.active) { await reader.cancel(); return; }
+
             if (done) break;
         }
 
@@ -18401,17 +18489,28 @@ class DemoShell {
         return mode ? { ...config, sdkOptions: { ...config.sdkOptions, permissionMode: mode } } : config;
     }
 
-    async createAgentSession({ switchTo = true, title = '', sessionScope = 'global', awaitRefresh = false } = {}) {
+    async createAgentSession({ switchTo = true, title = '', sessionScope = 'global', context, awaitRefresh = false } = {}) {
         const data = await this.agentApi.createSession({
-            ...(sessionScope === 'global' ? this.getAgentGlobalContext() : this.getAgentContext()),
+            ...(context || (sessionScope === 'global' ? this.getAgentGlobalContext() : this.getAgentContext())),
             title,
             sessionScope,
+            createdOutsideProject: sessionScope === 'global' && this.currentTopView !== 'page',
             providerConfig: this.getNewSessionProviderConfig()
         });
-        await this.loadAgentSessions();
+        const now = new Date().toISOString();
+        this.agentSessionsList = [{
+            ...data,
+            id: data.sessionId, title: data.title || title || '新会话',
+            sessionScope: data.sessionScope || sessionScope,
+            projectId: data.context?.projectId, pageId: data.context?.pageId, version: data.context?.version,
+            status: data.runState?.status || 'ready', hasHistory: false,
+            createdAt: now, updatedAt: now
+        }, ...this.agentSessionsList.filter(session => session.id !== data.sessionId)];
         if (switchTo) {
             await this.switchAgentSession(data.sessionId, { skipListReload: true, awaitRefresh });
         }
+        // Switching must not wait for unrelated history/search pagination.
+        this.loadAgentSessions().then(() => this.renderAgentSessionList()).catch(() => {});
         return data.sessionId;
     }
 
@@ -18455,13 +18554,14 @@ class DemoShell {
         return reusable?.id || null;
     }
 
-    async switchAgentSession(sessionId, { skipListReload = false, forceRefresh = false, awaitRefresh = false } = {}) {
+    async switchAgentSession(sessionId, { skipListReload = false, forceRefresh = false, awaitRefresh = false, sessionRecord = null } = {}) {
         if (!sessionId) return;
-        if (!forceRefresh && sessionId === this.agentSessionId && this.agentTimelineEvents.length) {
+        if (!forceRefresh && !this.agentTimelineLoading && sessionId === this.agentSessionId && this.agentTimelineEvents.length) {
             this.renderAgentWorkbench();
             return;
         }
-        if (sessionId !== this.agentSessionId) {
+        const changingSession = sessionId !== this.agentSessionId;
+        if (changingSession) {
             const previous = (this.agentSessionsList || []).find(session => session.id === this.agentSessionId);
             if (previous) {
                 const context = this._canvasRunScope || this.agentSessionContext || {};
@@ -18469,6 +18569,7 @@ class DemoShell {
             }
             this.notifyPreviewNavigation(); this.previewController = null;
         }
+        const draftSkill = changingSession ? this.switchAgentComposerDraft(sessionId) : this.agentActiveSkill;
         this.detachAgentSessionStream();
         if (this.agentEventStreamAbortController) {
             this.agentEventStreamAbortController.abort();
@@ -18478,7 +18579,7 @@ class DemoShell {
         this.agentModelView = null;
         this.agentAutoScroll = true; // Reset auto-scroll to true when switching sessions
         this.writeAgentStorage('session-id', sessionId);
-        const listSession = (this.agentSessionsList || []).find((session) => session.id === sessionId);
+        const listSession = sessionRecord || (this.agentSessionsList || []).find((session) => session.id === sessionId);
         const optimisticData = this.createAgentHistoryFromSessionListItem(listSession, sessionId);
         if (optimisticData) {
             this.hydrateAgentHistory(optimisticData);
@@ -18487,11 +18588,14 @@ class DemoShell {
             this.agentRunState = this.getDefaultAgentRunState();
             this.agentSessionContext = null;
             this.agentSessionScope = listSession?.sessionScope || 'page';
+            this.agentActiveSkill = null;
             this._needsFullTimelineRebuild = true;
         }
+        if (!this.agentRunState.active && draftSkill) this.agentActiveSkill = draftSkill;
         this.agentTimelineLoading = true;
         this.markAgentSessionListActive(sessionId);
         this.renderAgentChrome();
+        this.renderAgentPrdContext();
         this.updateAgentContextLabel();
         this.renderAgentControls();
         this._scheduleAgentTimelinePatch();
@@ -18508,6 +18612,24 @@ class DemoShell {
         if (awaitRefresh) {
             await refreshPromise;
         }
+    }
+
+    switchAgentComposerDraft(sessionId) {
+        this.agentComposerDrafts ||= new Map();
+        const message = this.agentInput?.value || '';
+        if (this.agentSessionId && (message || this.feedbackItems.length || this.agentPrdContext || this.agentAttachments.length || this.agentActiveSkill)) {
+            this.agentComposerDrafts.set(this.agentSessionId, {
+                message, feedback: this.feedbackItems, prd: this.agentPrdContext, attachments: this.agentAttachments,
+                skill: this.agentRunState.active ? null : this.agentActiveSkill
+            });
+        }
+        const draft = this.agentComposerDrafts.get(sessionId);
+        this.agentComposerDrafts.delete(sessionId);
+        if (this.agentInput) this.agentInput.value = draft?.message || '';
+        this.feedbackItems = draft?.feedback || [];
+        this.agentPrdContext = draft?.prd || null;
+        this.agentAttachments = draft?.attachments || [];
+        return draft?.skill || null;
     }
 
     markAgentSessionListActive(sessionId) {
@@ -18564,8 +18686,11 @@ class DemoShell {
         }
         if (sessionId !== this.agentSessionId) return;
         this.agentTimelineLoading = false;
+        const draftSkill = this.agentRunState.active ? null : this.agentActiveSkill;
         this.hydrateAgentHistory(data);
+        if (!this.agentRunState.active && draftSkill) this.agentActiveSkill = draftSkill;
         await this.loadAgentCommands();
+        if (sessionId !== this.agentSessionId) return;
         this.renderAgentWorkbench();
         const isGlobalSession = data.sessionScope === 'global' || data.context?.globalContext || data.context?.pageId === '__global__';
         const targetPageId = isGlobalSession ? null : (data.context?.pageId || this.activePageId);
@@ -18707,25 +18832,19 @@ class DemoShell {
             }
         }
 
-        if (!this.agentSessionId) {
-            try {
-                await this.createAgentSession({ switchTo: true });
-            } catch (error) {
-                this.agentRunState = this.getDefaultAgentRunState();
-                this.renderAgentWorkbench();
-            }
-            return;
-        }
+        const sessionId = this.agentSessionId;
+        if (!sessionId) return;
 
-        const cached = this.getCachedAgentSessionHistory(this.agentSessionId);
+        const cached = this.getCachedAgentSessionHistory(sessionId);
         if (cached) {
             this.hydrateAgentHistory(cached);
             this.renderAgentWorkbench({ deferHeavy: !this.agentWorkbenchOpen });
         }
 
         try {
-            const data = await this.agentApi.getSessionHistory(this.agentSessionId);
-            this.cacheAgentSessionHistory(this.agentSessionId, data);
+            const data = await this.agentApi.getSessionHistory(sessionId);
+            this.cacheAgentSessionHistory(sessionId, data);
+            if (sessionId !== this.agentSessionId) return;
             this.hydrateAgentHistory(data);
             this.loadAgentSessions({ prewarm: false })
                 .then(() => {
@@ -18736,6 +18855,7 @@ class DemoShell {
                 this.attachAgentSessionStream();
             }
         } catch (error) {
+            if (sessionId !== this.agentSessionId) return;
             // Server unavailable — try local cache
             if (cached) {
                 // Offline fallback: can't reconnect, force inactive if hydrate left active=true
@@ -18776,15 +18896,9 @@ class DemoShell {
         return this.createAgentSession({ switchTo: true, sessionScope });
     }
 
-    getCurrentAgentSessionScope() {
-        if (this.agentSessionScope) return this.agentSessionScope;
-        if (this.agentSessionContext?.globalContext || this.agentSessionContext?.pageId === '__global__') return 'global';
-        return 'page';
-    }
-
     async ensureCurrentAgentSession() {
         if (this.agentSessionId) return this.agentSessionId;
-        return this.ensureAgentSession({ sessionScope: this.getCurrentAgentSessionScope() });
+        return this.ensureAgentSession({ sessionScope: this.currentTopView === 'page' ? 'page' : 'global' });
     }
 
     async detachAgentSessionStream() {
@@ -18858,16 +18972,6 @@ class DemoShell {
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             this.showToast(message || '清空 Agent 上下文失败', true);
-        }
-    }
-
-    async updateSdkAgentModel(model) {
-        if (!model) return;
-        try {
-            const sessionId = await this.ensureCurrentAgentSession();
-            await this.agentApi.setModel(sessionId, model);
-        } catch (error) {
-            console.warn('Failed to call agent.setModel:', error);
         }
     }
 
@@ -18963,7 +19067,7 @@ class DemoShell {
     }
 
     async executePiSessionCommand(command, args) {
-        await this.ensureAgentSession();
+        await this.ensureCurrentAgentSession();
         const call = (operation, payload) => this.agentApi.piSessionCommand(this.agentSessionId, operation, payload).then(data => data.result);
         let operation = command.id;
         let payload = {};
@@ -19108,8 +19212,11 @@ class DemoShell {
             this.agentInput.value = '';
             if (!args) {
                 const currentModel = this.agentModelView?.effectiveModel?.modelId || this.getAgentConfigDraft().model || '未指定';
-                const active = this.getActiveProvider();
-                const models = Array.from(new Set((active?.models || []).concat(this.getAgentPreset(active?.presetId)?.models || []))).filter(Boolean);
+                const binding = this.agentModelView?.providerBinding;
+                const providerId = binding?.kind === 'magpie' ? MAGPIE_ID : binding?.providerId;
+                const active = this.agentProviderStore.providers.find(provider => provider.id === providerId) || this.getActiveProvider();
+                const models = isMagpie(active) ? this.magpieClient?.models.map(model => model.id) || []
+                    : Array.from(new Set((active?.models || []).concat(this.getAgentPreset(active?.presetId)?.models || []))).filter(Boolean);
                 this.showAgentChoicePrompt({
                     choiceType: 'model',
                     title: '切换模型',
@@ -19176,12 +19283,9 @@ class DemoShell {
 
         if (command.kind === 'skill' && command.skillId) {
             const skill = this.getAgentSkill(command.skillId);
-            if (skill?.id === 'create-new-page') this.setNewPageTargetDevice('infinite-canvas', { syncPrompt: false });
-            this.agentActiveSkill = skill || null;
-            this.openAgentWorkbench();
-
-            const desiredSessionScope = skill?.globalContext ? 'global' : 'page';
-            await this.ensureAgentSession({ sessionScope: desiredSessionScope });
+            if (!skill || !await this.openAgentWorkbenchForSkill(skill)) return;
+            if (skill.id === 'create-new-page') this.setNewPageTargetDevice('infinite-canvas', { syncPrompt: false });
+            this.agentActiveSkill = skill;
 
             const skillMessage = args;
 
@@ -19215,7 +19319,7 @@ class DemoShell {
     }
 
     async submitAgentMessage() {
-        if (this._agentReasoningSaving) return;
+        if (this._agentReasoningSaving || this._agentEntrySessionResolving) return;
         const message = this.agentInput?.value.trim() || '';
         const contextState = this.getAgentContextDeletionState(this.agentSessionContext || this.getAgentContext(), this.agentActiveSkill);
         const attachmentPayloads = this.getAgentAttachmentPayloads();
@@ -19325,7 +19429,7 @@ class DemoShell {
             const header = [
                 `## 页面元素反馈`,
                 ``,
-                `页面: \`${this.activePageId}/${this.activeVersion}\``,
+                `页面: \`${this.agentSessionContext?.pageId || this.activePageId}/${this.agentSessionContext?.version || this.activeVersion}\``,
                 `共 ${this.feedbackItems.length} 个元素需要修改:`,
                 ``
             ].join('\n');
@@ -19696,7 +19800,13 @@ class DemoShell {
         const draft = this.getAgentConfigDraft({ source: 'selected' });
         const target = this.getSelectedProvider();
         if (!draft.baseURL || !draft.apiKey) {
-            this.showToast('请先填写 Base URL 和 API Key', true);
+            if (this.unifiedSettings && !this.unifiedSettings.root.hidden) {
+                const settings = this.unifiedSettings.connections;
+                if (!draft.baseURL) settings.advanced.open = true;
+                settings.showValidation('获取模型前，请填写接口地址和 API Key。', draft.baseURL ? '#agentApiKeyInput' : '#agentBaseUrlInput');
+            } else {
+                this.showToast('请先填写接口地址和 API Key', true);
+            }
             return;
         }
         this.agentFetchingModels = true;
@@ -19710,17 +19820,17 @@ class DemoShell {
                 this.showToast('配置已切换，请在当前配置重新拉取模型');
                 return;
             }
-            const models = Array.isArray(result.models) ? result.models.filter(item => typeof item === 'string' && item.trim()) : [];
-            if (models.length) {
-                target.model = this.getAgentModelFormValue() || target.model || '';
-                target.models = [...new Set(models)];
-                this.unifiedSettings?.userTouched.add('models');
-                this.renderAgentModelPicker(target);
-                this.unifiedSettings?.refreshDirty();
+            const models = Array.isArray(result.models) ? [...new Set(result.models.filter(item => typeof item === 'string' && item.trim()))] : [];
+            if (models.length && this.unifiedSettings?.connections.editing && !this.unifiedSettings.root.hidden) {
+                this.unifiedSettings.setFeedback('');
+                this.unifiedSettings.connections.offerModels(models);
+            } else if (!models.length) {
+                this.showToast(result.message || '接口未返回模型。可手动添加模型 ID。');
             }
-            this.showToast(models.length ? `已从服务商更新 ${models.length} 个模型，保存后生效` : (result.message || '接口没有返回可用模型'));
         } catch (error) {
-            this.showToast(error instanceof Error ? error.message : String(error), true);
+            const message = error instanceof Error ? error.message : String(error);
+            if (this.unifiedSettings?.connections.editing) this.unifiedSettings.setFeedback(`获取模型失败。可重试或手动添加模型 ID。${message ? ` ${message}` : ''}`, true);
+            else this.showToast(message, true);
         } finally {
             this.agentFetchingModels = false;
             this.renderAgentControls();

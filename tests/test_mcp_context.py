@@ -77,6 +77,24 @@ class ContextTests(unittest.TestCase):
         self.write('src/pages/demo/reader/v1/index.html','<iframe src="../v2/index.html"></iframe>')
         with self.assertRaisesRegex(ValueError,'超出'): self.prepare('other')
 
+    def test_canvas_board_navigation_is_not_a_publish_dependency(self):
+        prefix = 'src/pages/demo/reader/v1/'
+        self.write(prefix + 'index.html', (APP / 'src/templates/infinite-canvas-document/index.html').read_text())
+        self.write(prefix + 'canvas-data.js', 'window.PROTA_CANVAS = ' + json.dumps({
+            'schemaVersion': 1, 'nodes': [{'id': 'editor', 'type': 'board', 'src': 'boards/editor/index.html'}],
+            'edges': [],
+        }) + ';')
+        self.write(prefix + 'boards/editor/index.html', '<script src="app.js"></script>')
+        self.write(prefix + 'boards/editor/app.js', '''
+            function back() { window.location.href = '../reader/v16/index.html'; }
+            const image = `<img data-src="/assets/photo.png">`;
+        ''')
+        _, _, manifest = self.prepare()
+        paths = {resource['relativePath'] for resource in manifest['resources'].values()}
+        self.assertIn('assets/photo.png', paths)
+        self.assertTrue(any(path.endswith('/boards/editor/app.js') for path in paths))
+        self.assertFalse(any(path.endswith('/reader/v16/index.html') for path in paths))
+
     def test_large_resource_fails_with_size_diagnostic(self):
         from server.mcp_context import MAX_FILE
         file=self.root/'src/pages/demo/reader/v1/oversized.bin'
@@ -148,6 +166,17 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(copied['mcpUrl'],'https://share.example.com/mcp/'+self.token)
         self.assertNotIn(self.token,json.dumps(inventory(self.root)))
         self.assertEqual((self.root/'data/share-mcp-tokens.json').stat().st_mode & 0o777,0o600)
+
+    def test_gateway_retains_mcp_dependencies_outside_browser_grants(self):
+        asset = 'assets/mcp-only.png'
+        self.write(asset, 'MCP dependency')
+        self.write('src/pages/demo/reader/v1/styles.css', 'body { background: url( /assets/mcp-only.png ); }')
+        directory, static, manifest = self.prepare()
+        content = self.deployer.prepare_gateway(directory, static, [self.share])
+        grant = json.loads((content.parent / 'access.json').read_text())['shares'][0]
+        self.assertIn(asset, {resource['relativePath'] for resource in manifest['resources'].values()})
+        self.assertNotIn('/' + asset, grant['files'])
+        self.assertEqual((content / asset).read_text(), 'MCP dependency')
 
     def test_api_rejects_short_tokens_and_resumes_frozen_content_after_working_files_deleted(self):
         import io
@@ -263,12 +292,21 @@ class ContextTests(unittest.TestCase):
 
 class RevisionContextTests(unittest.TestCase):
     def test_pinned_revision_is_verified_and_working_copy_never_replaces_it(self):
+        self.check_pinned_revision(shared_runtime=False)
+
+    def test_frozen_canvas_resolves_revisions_from_workspace_history(self):
+        self.check_pinned_revision(shared_runtime=True)
+
+    def check_pinned_revision(self, shared_runtime):
         from tests.test_board_revisions import BoardRevisionTests
         fixture=BoardRevisionTests();fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         first=fixture.create()
         (fixture.board/'index.html').write_text('<h1>Latest must not replace historical</h1>')
-        (fixture.version/'index.html').write_text('<script src="canvas-data.js"></script>')
+        if shared_runtime:
+            shutil.copyfile(APP/'src/templates/infinite-canvas-document/index.html', fixture.version/'index.html')
+        else:
+            (fixture.version/'index.html').write_text('<script src="canvas-data.js"></script>')
         layout=json.loads(fixture.layout.read_text().split('=',1)[1].strip().removesuffix(';'))
         layout['nodes'].append({**layout['nodes'][0],'id':'home-copy','boardVersionId':'v2'})
         layout['edges']=[{'id':'edge-1','sourceNodeId':'home','targetNodeId':'other'}]
@@ -281,6 +319,10 @@ class RevisionContextTests(unittest.TestCase):
         save_policy(fixture.root,file.name,create_policy({},token),mcp_token=token)
         deployer=VercelDeployer(fixture.root)
         static=deployer.prepare(fixture.root/'release',[file])
+        published = share_payload(static/'shares'/file.name)
+        self.assertEqual(bool(published.get('canvasEntryPath')), shared_runtime)
+        if shared_runtime:
+            self.assertFalse((static/Path(published['canvasEntryPath']).parents[1]/'board-history').exists())
         m=json.loads((static/'.mcp'/file.name/'manifest.json').read_text())
         p=m['pages'][0]
         self.assertEqual(p['edges'],layout['edges'])
@@ -298,7 +340,8 @@ class RevisionContextTests(unittest.TestCase):
         self.assertFalse(any(r['source']=='content' and r['relativePath'].endswith('boards/home/index.html') for r in m['resources'].values()))
         save_policy(fixture.root,file.name,create_policy({},secrets.token_urlsafe(32)))
         (fixture.page/'board-history/b_home'/first['revisionId']/'files/boards/home/index.html').write_text('tampered')
-        with self.assertRaises(ValueError): deployer.prepare(fixture.root/'broken',[file])
+        with self.assertRaisesRegex(ValueError, '画板历史资源被修改或损坏'):
+            deployer.prepare(fixture.root/'broken',[file])
 
 
 if __name__ == '__main__': unittest.main()

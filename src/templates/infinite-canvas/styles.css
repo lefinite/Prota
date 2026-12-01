@@ -727,7 +727,9 @@ button:has(svg):not(:has(.button-label)) {
 .node.text.selected {
   outline-color: var(--accent);
 }
-.node.text .node-content,
+.node.text .node-content {
+  padding: .8em;
+}
 .node.note .node-content,
 .node.rect .node-content {
   padding: 16px;
@@ -1023,6 +1025,9 @@ body.agent-working .node.selected:after {
   border-radius: 6px;
   pointer-events: none;
 }
+/* Loading is not an editable empty document. Paint chrome only after startup completes. */
+html:not([data-prota-canvas-ready="true"]) :is(#stage,.creation-tools,.right-tools,.canvas-identity,.canvas-section-nav){visibility:hidden}
+[data-canvas-author-only][hidden],
 body.readonly .creation-tools,
 body.readonly #first-board,
 body.readonly #empty-agent,
@@ -1288,6 +1293,8 @@ body.agent-working .board-agent {
 #connection-tools{position:absolute;z-index:35;display:flex;align-items:center;gap:3px;max-width:calc(100vw - 24px);padding:5px;border-radius:12px;overflow-x:auto}
 #connection-tools[hidden],#connection-tools button[hidden]{display:none}
 #connection-tools button{flex:none;min-width:34px;min-height:34px;padding:8px;border-radius:7px;font-size:12px;gap:5px}
+#connection-tools .connection-width{flex:none;min-height:34px;max-width:80px;padding:0 6px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:inherit;font:inherit;cursor:pointer}
+#connection-tools .connection-width:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 #connection-tools button svg{flex:none;pointer-events:none}
 #connection-tools .connection-styles{display:flex;gap:2px;padding:0 5px;margin:0 3px;border-inline:1px solid var(--line)}
 #connection-tools [data-kind][aria-pressed="true"]{background:color-mix(in srgb,var(--stroke-color) 12%,white);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--stroke-color) 25%,white)}
@@ -1355,8 +1362,8 @@ body.agent-working .board-agent {
 #stage[data-connection-drag="vertical"],#stage[data-connection-drag="vertical"] *{cursor:ew-resize!important}
 
 /* One Markdown surface for local text, linked documents and the editor preview. */
-:is(.node.text .node-content,.markdown-body){font-family:inherit;line-height:1.75;overflow-wrap:anywhere;}
-:is(.node.text:not(.editing) .node-content,.markdown-body) :is(h1,h2,h3,h4,h5,h6){font-weight:650;line-height:1.35;letter-spacing:-.025em;margin:1.3em 0 .55em;}
+:is(.node.text .node-content,.markdown-body){font-family:inherit;line-height:1.55;overflow-wrap:anywhere;white-space:normal;}
+:is(.node.text .node-content,.markdown-body) :is(h1,h2,h3,h4,h5,h6){font-weight:650;line-height:1.35;letter-spacing:-.025em;margin:1.3em 0 .55em;}
 :is(.node.text .node-content,.markdown-body)>:first-child{margin-top:0;}
 :is(.node.text .node-content,.markdown-body)>:last-child{margin-bottom:0;}
 :is(.node.text .node-content,.markdown-body) h1{font-size:1.85em;}
@@ -1379,7 +1386,7 @@ body.agent-working .board-agent {
 :is(.node.text .node-content,.markdown-body) img{max-width:100%;height:auto;border-radius:6px;}
 :is(.node.text .node-content,.markdown-body) hr{border:0;border-top:1px solid #dce1e9;margin:1.5em 0;}
 :is(.node.text .node-content,.markdown-body) input[type=checkbox]{margin-right:.45em;accent-color:#6573b8;}
-.node.text.editing .node-content{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.9em;line-height:1.5;white-space:pre-wrap;caret-color:#5364cf;background:#fff;}
+.node.text.editing .node-content{font-family:inherit;font-size:inherit;line-height:1.55;white-space:pre-wrap;caret-color:#5364cf;background:transparent;}
 .markdown-inline-tools{position:fixed;z-index:70;display:flex;gap:6px;align-items:center;max-width:calc(100vw - 24px);padding:5px;border:1px solid #e1e5ec;border-radius:10px;background:#fff;box-shadow:0 5px 20px #26324910;overflow-x:auto;}
 .markdown-toolbar{display:flex;align-items:center;gap:2px;}
 .markdown-toolbar button,.markdown-inline-tools>button{min-width:32px;height:32px;padding:0 8px;border:0;background:transparent;border-radius:5px;color:#515969;font:500 13px/1 inherit;white-space:nowrap;}
@@ -1402,7 +1409,7 @@ body.agent-working .board-agent {
 .markdown-editor-panes{display:grid;grid-template-columns:1fr 1fr;flex:1;min-height:0;}
 .markdown-editor-panes textarea{width:100%;height:100%;box-sizing:border-box;resize:none;border:0;border-right:1px solid #e9edf3;background:#fcfcfe;padding:28px;color:#3d4657;outline:none;font:14px/1.85 ui-monospace,SFMono-Regular,Consolas,monospace;tab-size:2;}
 .markdown-editor-panes textarea:focus{box-shadow:inset 2px 0 #818fca;}
-.markdown-editor-preview{padding:28px 36px;overflow:auto;font-size:16px;white-space:normal;}
+.markdown-editor-preview{padding:.8em;overflow:auto;font-size:20px;white-space:normal;}
 .markdown-editor-dialog[data-mode=source] .markdown-editor-panes,.markdown-editor-dialog[data-mode=preview] .markdown-editor-panes{grid-template-columns:1fr;}
 .markdown-editor-dialog[data-mode=source] article,.markdown-editor-dialog[data-mode=preview] textarea{display:none;}
 .markdown-editor-footer{display:flex;align-items:center;gap:10px;border-top:1px solid #edf0f4;padding:12px 20px;flex-shrink:0;}
@@ -1411,7 +1418,7 @@ body.agent-working .board-agent {
 .markdown-editor-footer button{padding:7px 18px;border:1px solid #e1e5ec;border-radius:7px;background:#fff;color:#50596b;}
 .markdown-editor-footer button.primary{background:#5c6db2;color:#fff;border-color:#5c6db2;}
 .markdown-editor-dialog :focus-visible,.markdown-inline-tools button:focus-visible{outline:2px solid #7383c6;outline-offset:2px;}
-@media(max-width:640px){.markdown-editor-dialog{width:calc(100vw - 16px);height:calc(100dvh - 24px);border-radius:10px;}.markdown-editor-header{padding:12px;gap:8px;}.markdown-editor-panes textarea,.markdown-editor-preview{padding:20px;}.markdown-editor-format{padding:7px 10px;}.markdown-editor-modes button{padding:4px 8px;}.markdown-inline-tools .markdown-toolbar button:nth-child(n+6){display:none;}}
+@media(max-width:640px){.markdown-editor-dialog{width:calc(100vw - 16px);height:calc(100dvh - 24px);border-radius:10px;}.markdown-editor-header{padding:12px;gap:8px;}.markdown-editor-panes textarea{padding:20px;}.markdown-editor-preview{padding:.8em;}.markdown-editor-format{padding:7px 10px;}.markdown-editor-modes button{padding:4px 8px;}.markdown-inline-tools .markdown-toolbar button:nth-child(n+6){display:none;}}
 
 :is(.node.text .node-content,.markdown-body) [align=center]{text-align:center;}
 :is(.node.text .node-content,.markdown-body) [align=right]{text-align:right;}
@@ -1419,8 +1426,6 @@ body.agent-working .board-agent {
 
 @media(max-width:640px){.markdown-editor-dialog[data-mode=split] .markdown-editor-panes{grid-template-columns:1fr;grid-template-rows:1fr 1fr;}.markdown-editor-dialog[data-mode=split] textarea{border-right:0;border-bottom:1px solid #e9edf3;}}
 
-:is(.node.text:not(.editing) .node-content,.markdown-body)>:first-child{margin-top:0;}
-:is(.node.text:not(.editing) .node-content,.markdown-body)>:last-child{margin-bottom:0;}
 
 .node.board > .node-title { display: flex; align-items: center; gap: calc(7px / var(--zoom)); width: 100%; }
 /* 固定状态图钉：保持在标题行内、样式不变，整体向右平移到行尾（画板右上角）；只有激活画板（预览/试用）时出现。 */
@@ -1638,9 +1643,7 @@ body.agent-working .board-agent {
 .canvas-mermaid [role=status]{font:13px/1.6 -apple-system,'PingFang SC',sans-serif;color:#7b8390;}
 .canvas-mermaid[data-state=error] [role=status]{color:#b24a50;}
 
-/* Canvas text is a plain, in-place writing surface. Imported documents own Markdown UI. */
-.node.text.plain-text:not(.editing) .node-content{white-space:normal;line-height:1.55;}
-.node.text.plain-text.editing textarea.node-content{font-family:inherit;font-size:inherit;line-height:1.55;background:transparent;}
+/* All text origins share the Markdown surface and the same in-place editor above. */
 
 
 .inspector-control input[hidden]{display:none}

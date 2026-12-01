@@ -21,12 +21,13 @@ class AgentProviderPersistenceTest(unittest.TestCase):
             {'id': 'direct', 'model': 'one', 'models': ['one', 'two', 'three'], 'enabledModels': ['one', 'two', 'two']},
             {'id': 'empty', 'enabledModels': []},
             {'id': 'legacy', 'model': 'one'},
-            {'id': 'integration:magpie', 'enabledModels': ['group/a'], 'apiKey': 'discard'}
+            {'id': 'integration:magpie', 'enabledModels': ['group/a'], 'pinnedModelId': 'group/a', 'apiKey': 'discard'}
         ]})['providers']
         self.assertEqual(result[0]['enabledModels'], ['one', 'two'])
         self.assertEqual(result[1]['enabledModels'], [])
         self.assertNotIn('enabledModels', result[2])
         self.assertEqual(result[3]['enabledModels'], ['group/a'])
+        self.assertEqual(result[3]['pinnedModelId'], 'group/a')
         self.assertEqual(result[3]['apiKey'], '')
 
     def test_default_permission_mode_is_independent_and_validated(self):

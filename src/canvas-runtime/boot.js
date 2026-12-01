@@ -25,9 +25,10 @@
     const css = document.createElement('link'); css.rel = 'stylesheet'; css.href = new URL('styles.css', base).href;
     const styled = new Promise((resolve, reject) => { css.onload = resolve; css.onerror = () => reject(new Error('未能加载 styles.css')); });
     document.head.append(css);
+    // Do not insert editor chrome before its stylesheet can enforce hidden states.
+    await styled;
     await load('editor-shell.js');
     for (const name of manifest.scripts) await load(name);
-    await styled;
     Object.assign(window.protaCanvas, {runtimeHash:manifest.runtimeHash, shellFormat:'shared-v1', documentSchema:window.PROTA_CANVAS.schemaVersion});
     const extensionNode = document.getElementById('prota-canvas-extensions');
     if (extensionNode) {

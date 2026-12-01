@@ -7,27 +7,36 @@ class AgentApiClient {
         return `${this.baseURL}${path}`;
     }
 
-    async request(path, { method = 'GET', body, signal, stream = false } = {}) {
-        const response = await fetch(this.url(path), {
-            method,
-            headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
-            body: body === undefined ? undefined : JSON.stringify(body),
-            signal
-        });
+    async request(path, { method = 'GET', body, signal, stream = false, timeoutMs = 30000 } = {}) {
+        if (!stream) {
+            const timeout = AbortSignal.timeout(timeoutMs);
+            signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+        }
+        try {
+            const response = await fetch(this.url(path), {
+                method,
+                headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+                body: body === undefined ? undefined : JSON.stringify(body),
+                signal
+            });
 
-        if (stream) {
-            if (!response.ok || !response.body) {
+            if (stream) {
+                if (!response.ok || !response.body) {
+                    throw new Error(await this.readError(response, 'Agent Gateway 请求失败'));
+                }
+                return response;
+            }
+
+            if (!response.ok) {
                 throw new Error(await this.readError(response, 'Agent Gateway 请求失败'));
             }
-            return response;
-        }
 
-        if (!response.ok) {
-            throw new Error(await this.readError(response, 'Agent Gateway 请求失败'));
+            const text = await response.text();
+            return text ? JSON.parse(text) : null;
+        } catch (error) {
+            if (error?.name === 'TimeoutError') throw new Error('Agent 请求超时，请刷新确认当前状态后重试。');
+            throw error;
         }
-
-        const text = await response.text();
-        return text ? JSON.parse(text) : null;
     }
 
     async readError(response, fallback) {
@@ -39,6 +48,14 @@ class AgentApiClient {
         } catch {
             return text;
         }
+    }
+
+    getWebSearchSettings() {
+        return this.request('/api/agent/web-search-settings');
+    }
+
+    saveWebSearchSettings(body) {
+        return this.request('/api/agent/web-search-settings', { method: 'POST', body });
     }
 
     getSkills({ includeDisabled = false } = {}) {
@@ -76,10 +93,11 @@ class AgentApiClient {
         return this.request('/api/agent/sdk');
     }
 
-    listSessions({ limit = 30, cursor = '', query = '' } = {}) {
+    listSessions({ limit = 30, cursor = '', query = '', includeDrafts = false } = {}) {
         const params = new URLSearchParams({ limit: String(limit) });
         if (cursor) params.set('cursor', cursor);
         if (query) params.set('query', query);
+        if (includeDrafts) params.set('includeDrafts', '1');
         return this.request(`/api/agent/sessions?${params.toString()}`);
     }
 

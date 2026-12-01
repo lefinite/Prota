@@ -1,6 +1,7 @@
+import { listProductTemplates, TEMPLATE_LIBRARY } from './product-templates.mjs';
 import { userEditBoundary } from './user-edits.mjs';
 import { MagpieBridge, MAGPIE_ID, magpieError } from './magpie/bridge.mjs';
-import { ModelBindings, bindingView } from './magpie/bindings.mjs';
+import { ModelBindings, bindingView, normalizeBinding } from './magpie/bindings.mjs';
 import { canvasPersistence } from './canvas-autosave.mjs';
 import { mergePiCommands } from './pi/command-registry.mjs';
 import { buildConnectionProbe } from './pi/connection-probe.mjs';
@@ -21,6 +22,7 @@ import { agentBuild } from './agent-build.mjs';
 import { ensureEngineInfo, sessionPaths, synchronizeEngineInfo } from './pi/session-adapter.mjs';
 import { knownSecrets, redactSecrets } from './pi/secrets.mjs';
 import { configuredMcpSecrets, enabledMcpTools } from './pi/mcp-adapter.mjs';
+import { readWebSearchSettings, saveWebSearchSettings, webSearchSettingsView } from './pi/web-search.mjs';
 import { resolveExecutionSkill } from './pi/skill-adapter.mjs';
 
 const execPromise = promisify(exec);
@@ -41,7 +43,7 @@ const LEGACY_TEMPLATE_DATA_PATH = path.join(ROOT_DIR, 'data', 'templates.json');
 const TEMPLATE_STATE_PATH = path.join(configDirectory, 'template-states.json');
 const HEARTBEAT_INTERVAL_MS = 8000;
 const SIMULATION_STEP_DELAY_MS = 420;
-const MAX_AGENT_IMAGE_ATTACHMENTS = 4;
+const MAX_AGENT_IMAGE_ATTACHMENTS = 9;
 const MAX_AGENT_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_SESSION_TITLE_CHARS = 10;
 const SESSION_TITLE_FALLBACK = '新会话';
@@ -1186,6 +1188,7 @@ function createSessionSnapshot(session) {
         title: session.engineInfo?.sessionName || normalizeSessionTitle(session.title || createSessionTitle(session.context)),
         titleSource: session.titleSource || null,
         sessionScope: inferSessionScope(session),
+        createdOutsideProject: session.createdOutsideProject,
         sdkSessionId: session.sdkSessionId || session.id,
         engineInfo: session.engineInfo || null,
         parentSession: session.parentSession || null,
@@ -1231,6 +1234,7 @@ function createSessionListItem(session) {
         id: session.id,
         title: session.engineInfo?.sessionName || normalizeSessionTitle(session.title || createSessionTitle(session.context)),
         sessionScope,
+        createdOutsideProject: session.createdOutsideProject,
         projectId: session.context.projectId || 'readify',
         pageId: session.context.pageId,
         version: session.context.version,
@@ -1423,10 +1427,10 @@ async function writeSessionIndex() {
     await fs.writeFile(path.join(getWorkspaceRoot(), 'data', 'agent-sessions', 'index.json'), JSON.stringify({ sessions: items }, null, 2));
 }
 
-async function persistSession(session) {
+async function persistSession(session, { touch = true } = {}) {
     if (!session || session.closed || session._summaryOnly) return;
     const operation = (async () => {
-        session.updatedAt = new Date().toISOString();
+        if (touch) session.updatedAt = new Date().toISOString();
         await ensureSessionStorageDir();
         await fs.writeFile(getSessionFilePath(session.id), JSON.stringify(createSessionSnapshot(session), null, 2));
         await writeSessionIndex();
@@ -1437,11 +1441,13 @@ async function persistSession(session) {
 
 function schedulePersistSession(session, delay = SESSION_PERSIST_DEBOUNCE_MS) {
     if (!session || session.closed) return;
+    // Order sessions by activity, independent of when the write happens.
+    session.updatedAt = new Date().toISOString();
     const existing = scheduledSessionPersists.get(session.id);
     if (existing) clearTimeout(existing);
     const timer = setTimeout(() => {
         scheduledSessionPersists.delete(session.id);
-        persistSession(session).catch((error) => {
+        persistSession(session, { touch: false }).catch((error) => {
             console.warn('[agent-gateway] Failed to persist session event:', error);
         });
     }, delay);
@@ -1516,6 +1522,7 @@ async function getHydratedSession(sessionId) {
             ),
             titleSource: snapshot.titleSource || null,
             sessionScope: inferSessionScope(snapshot),
+            createdOutsideProject: snapshot.createdOutsideProject === true,
             sdkSessionId: snapshot.sdkSessionId || snapshot.id,
             engineInfo: snapshot.engineInfo || null,
             parentSession: snapshot.parentSession || null,
@@ -1545,7 +1552,7 @@ async function getHydratedSession(sessionId) {
         sessions.set(session.id, session);
         await modelBindings.reconcile(session);
         if (JSON.stringify(snapshot.context || {}) !== JSON.stringify(normalizedContext)) {
-            await persistSession(session);
+            await persistSession(session, { touch: false });
         }
         return session;
     } catch (error) {
@@ -1591,7 +1598,7 @@ function normalizeHydratedRunState(session) {
     };
 }
 
-function createSession({ context, providerConfig, providerBinding = null, sessionScope = 'page' }) {
+function createSession({ context, providerConfig, providerBinding = null, sessionScope = 'page', createdOutsideProject = false }) {
     const id = randomUUID();
     const normalizedContext = normalizeContext({
         ...context,
@@ -1602,6 +1609,7 @@ function createSession({ context, providerConfig, providerBinding = null, sessio
         id,
         title: createSessionTitle(normalizedContext),
         sessionScope,
+        createdOutsideProject: sessionScope === 'global' && createdOutsideProject === true,
         sdkSessionId: id,
         createdAt,
         updatedAt: createdAt,
@@ -2546,7 +2554,8 @@ async function deleteTemplateSystem(templateId) {
     if (!normalizedTemplateId) {
         throw createClassifiedError('模板 ID 不能为空。', 'invalid_template', 400);
     }
-    const targetDir = path.join(TEMPLATE_SYSTEMS_DIR, normalizedTemplateId);
+    const custom = (await listProductTemplates(getWorkspaceRoot())).some(t => t.id === normalizedTemplateId);
+    const targetDir = path.join(custom ? path.join(getWorkspaceRoot(), TEMPLATE_LIBRARY) : TEMPLATE_SYSTEMS_DIR, normalizedTemplateId);
     let stat;
     try {
         stat = await fs.stat(targetDir);
@@ -2584,6 +2593,10 @@ async function listTemplateSystems({ includeDisabled = true } = {}) {
         if (includeDisabled || template.enabled) templates.push(template);
     }
 
+    for (const template of await listProductTemplates(getWorkspaceRoot())) {
+        template.enabled = !disabled.has(template.id);
+        if (includeDisabled || template.enabled) templates.push(template);
+    }
     templates.sort((a, b) => String(a.name || a.id).localeCompare(String(b.name || b.id), 'zh-CN'));
     return {
         version: 2,
@@ -2645,7 +2658,7 @@ async function readTemplateSystem(dirName, legacyTemplate = null) {
         const absoluteFile = path.join(dir, fileName);
         try {
             await fs.access(absoluteFile);
-            files[key] = toPosixRelativePath(absoluteFile);
+            files[key] = path.relative(ROOT_DIR, absoluteFile).split(path.sep).join('/');
         } catch {
             files[key] = null;
         }
@@ -2671,7 +2684,7 @@ async function readTemplateSystem(dirName, legacyTemplate = null) {
         preview,
         filePath: files.design || legacyTemplate?.filePath || null,
         files,
-        manifestPath: manifest ? toPosixRelativePath(manifestPath) : null,
+        manifestPath: manifest ? path.relative(ROOT_DIR, manifestPath).split(path.sep).join('/') : null,
         schemaVersion: manifest?.schemaVersion || null,
         importMode: manifest?.importMode || null
     };
@@ -4121,6 +4134,12 @@ async function runProtectedSessionTask(session, descriptor, { internalInstructio
         } else {
             const prompt = await buildActionPrompt(session, descriptor, internalInstructions);
             const queryOptions = composeQueryOptions(session, descriptor);
+            try {
+                queryOptions.webSearch = readWebSearchSettings(configDirectory);
+            } catch {
+                console.warn('[agent-gateway] Could not read the local web search settings. Web tools are unavailable for this run.');
+                queryOptions.webSearch = { enabled: false };
+            }
             queryOptions.requestTimeoutMs = getProviderRequestTimeoutMs(session.providerConfig);
             activeRun.maxTurns = queryOptions.maxTurns;
             finalResult = await piGateway.run(session, {
@@ -5438,7 +5457,7 @@ async function readJsonBody(req) {
     const chunks = [];
     for await (const chunk of req) {
         chunks.push(Buffer.from(chunk));
-        const limit = req.url?.includes('model-binding') || req.url?.includes('/magpie/') ? 32768 : 48 * 1024 * 1024;
+        const limit = req.url?.includes('model-binding') || req.url?.includes('/magpie/') || req.url?.includes('/web-search-settings') ? 32768 : Math.ceil(MAX_AGENT_IMAGE_ATTACHMENTS * MAX_AGENT_IMAGE_BYTES * 4 / 3) + 1024 * 1024;
         if (chunks.reduce((n, b) => n + b.length, 0) > limit) throw magpieError('body_too_large', '请求内容过大。', 413);
     }
     if (!chunks.length) return {};
@@ -5464,10 +5483,17 @@ function sendText(res, statusCode, message) {
 
 async function handleCreateSession(req, res) {
     const body = await readJsonBody(req);
+    const providerConfig = body.providerConfig || {};
+    const providerBinding = (providerConfig.adapter === 'magpie' || providerConfig.provider === MAGPIE_ID)
+        && providerConfig.pinnedModelId != null
+        ? normalizeBinding({ kind: 'magpie', policy: 'pinned', pinnedModelId: providerConfig.pinnedModelId })
+        : null;
     const session = createSession({
         context: body,
-        providerConfig: body.providerConfig || {},
-        sessionScope: body.sessionScope === 'global' ? 'global' : 'page'
+        providerConfig,
+        providerBinding,
+        sessionScope: body.sessionScope === 'global' ? 'global' : 'page',
+        createdOutsideProject: body.createdOutsideProject
     });
     if (session.providerBinding?.kind === 'magpie') {
         try { await modelBindings.apply(session, session.providerBinding); }
@@ -5481,6 +5507,7 @@ async function handleCreateSession(req, res) {
         sessionId: session.id,
         title: session.title,
         sessionScope: inferSessionScope(session),
+        createdOutsideProject: session.createdOutsideProject,
         context: session.context,
         providerConfig: sanitizeProviderConfig(session.providerConfig),
         ...bindingView(session),
@@ -5573,6 +5600,7 @@ async function handleDownloadZip(req, res) {
 function encodeSessionCursor(item) {
     return Buffer.from(JSON.stringify({
         updatedAt: item.updatedAt || item.createdAt || '',
+        createdAt: item.createdAt || '',
         id: item.id
     })).toString('base64url');
 }
@@ -5591,20 +5619,9 @@ function compareSessionListItems(left, right) {
     const leftTime = new Date(left.updatedAt || left.createdAt || 0).getTime();
     const rightTime = new Date(right.updatedAt || right.createdAt || 0).getTime();
     if (leftTime !== rightTime) return rightTime - leftTime;
+    const creationOrder = new Date(right.createdAt || 0).getTime() - new Date(left.createdAt || 0).getTime();
+    if (creationOrder) return creationOrder;
     return String(right.id || '').localeCompare(String(left.id || ''));
-}
-
-function isVisibleSessionListItem(item) {
-    if (item.archived) return false;
-    if (item.hasHistory !== false) return true;
-    const title = String(item.title || '').trim();
-    const summary = String(item.lastSummary || '').trim();
-    const genericTitle = !title || title === '新会话' || title === '新增页面';
-    const placeholderSummary = !summary
-        || summary === '尚未建立会话'
-        || summary === '已连接，等待新的任务。'
-        || summary === '已连接，等待新的任务';
-    return !(genericTitle && placeholderSummary);
 }
 
 async function handleListSessions(res, url) {
@@ -5615,9 +5632,10 @@ async function handleListSessions(res, url) {
     );
     const query = String(url.searchParams.get('query') || '').trim().toLowerCase();
     const cursor = decodeSessionCursor(url.searchParams.get('cursor'));
+    const includeDrafts = url.searchParams.get('includeDrafts') === '1';
     let items = Array.from(sessions.values())
         .map((session) => createSessionListItem(session))
-        .filter(isVisibleSessionListItem)
+        .filter(item => !item.archived && (includeDrafts || item.hasHistory !== false))
         .filter((item) => {
             if (!query) return true;
             return [item.title, item.pageId, item.version, item.lastSummary, item.contextLabel]
@@ -5666,6 +5684,7 @@ async function handleHistory(res, session) {
         sessionId: session.id,
         title: session.engineInfo?.sessionName || normalizeSessionTitle(session.title),
         sessionScope: inferSessionScope(session),
+        createdOutsideProject: session.createdOutsideProject,
         context: session.context,
         providerConfig: sanitizeProviderConfig(session.providerConfig),
         ...bindingView(session),
@@ -5741,7 +5760,9 @@ async function handleSdkSetContext(req, res, session) {
         globalContext: sessionScope === 'global'
     });
     session.sessionScope = sessionScope;
-    await piGateway.dispose(session.id);
+    // Page bindings are metadata; Pi runs in the workspace, not the page dir.
+    // Automatic binding after page creation can arrive during a tool call.
+    // Keep that process alive. ensure() handles actual runtime config changes.
     await persistSession(session);
     emitEvent(session, 'session_ready', {
         sessionId: session.id,
@@ -5856,7 +5877,13 @@ async function handleSdkFork(req, res) {
 }
 
 async function branchPiSession(source, entryId = null) {
-    const target = createSession({ context: structuredClone(source.context), providerConfig: structuredClone(source.providerConfig), providerBinding: structuredClone(source.providerBinding), sessionScope: source.sessionScope });
+    const target = createSession({
+        context: structuredClone(source.context),
+        providerConfig: structuredClone(source.providerConfig),
+        providerBinding: structuredClone(source.providerBinding),
+        sessionScope: source.sessionScope,
+        createdOutsideProject: source.createdOutsideProject
+    });
     if (source.providerBinding?.kind === 'magpie') { target.providerConfig = structuredClone(source.providerConfig); target.effectiveModel = structuredClone(source.effectiveModel); target.bindingRevision = source.bindingRevision; }
     try {
         await piGateway.clone(source, target, entryId);
@@ -6342,6 +6369,27 @@ const server = http.createServer(async (req, res) => {
     }
 
     try {
+        if (url.pathname === '/api/agent/web-search-settings') {
+            res.setHeader('Cache-Control', 'no-store');
+            if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)
+                || !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) {
+                sendJson(res, 403, { message: '只能在本机管理网页搜索。' }); return;
+            }
+            if (req.method === 'GET') {
+                sendJson(res, 200, webSearchSettingsView(readWebSearchSettings(configDirectory))); return;
+            }
+            if (req.method === 'POST' && /^application\/json(?:;|$)/i.test(req.headers['content-type'] || '')) {
+                try {
+                    const body = await readJsonBody(req);
+                    sendJson(res, 200, saveWebSearchSettings(configDirectory, body));
+                } catch (error) {
+                    if (!(error instanceof SyntaxError) && !error.statusCode) throw error;
+                    sendJson(res, error.statusCode || 400, { message: error instanceof SyntaxError ? '设置格式有误。' : error.message });
+                }
+                return;
+            }
+            sendJson(res, 405, { message: '不支持此设置操作。' }); return;
+        }
         const bindingRoute = matchPath(url.pathname, '/api/agent/session/:sessionId/model-binding');
         if (url.pathname.startsWith('/api/agent/magpie/') || bindingRoute) {
             if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)) throw magpieError('forbidden', 'Local Portal requests only', 403);
@@ -6385,7 +6433,7 @@ const server = http.createServer(async (req, res) => {
                     await Promise.allSettled([...pendingWorkspaceWrites]);
                     let sourceAvailable = true;
                     try { getWorkspaceRoot(); } catch { sourceAvailable = false; }
-                    if (sourceAvailable) for (const session of sessions.values()) if (!session._summaryOnly) await persistSession(session);
+                    if (sourceAvailable) for (const session of sessions.values()) if (!session._summaryOnly) await persistSession(session, { touch: false });
                 } catch (error) { workspaceChanging = false; throw error; }
                 sendJson(res, 200, { ok: true }); return;
             }
@@ -6893,10 +6941,16 @@ async function shutdownGateway() {
         for (const subscriber of session.subscribers || []) closeSubscriber(subscriber);
     }
     await piGateway.manager.disposeAll();
-    await Promise.allSettled([...sessions.values()].filter(session => !session._summaryOnly).map(persistSession));
+    await Promise.allSettled([...sessions.values()].filter(session => !session._summaryOnly)
+        .map(session => persistSession(session, { touch: false })));
     for (const timer of scheduledSessionPersists.values()) clearTimeout(timer);
     server.close(() => process.exit(0));
     server.closeAllConnections();
 }
 process.once('SIGTERM', shutdownGateway);
 process.once('SIGINT', shutdownGateway);
+if (process.env.PROTA_PARENT_WATCH === '1') {
+    process.stdin.resume();
+    process.stdin.once('end', shutdownGateway);
+    process.stdin.once('close', shutdownGateway);
+}

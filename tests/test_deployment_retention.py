@@ -66,6 +66,21 @@ class RetentionTests(unittest.TestCase):
             self.run_cleanup(verify=ValueError('unreachable'))
         self.assertEqual(self.deleted, [])
 
+    def test_withdrawal_purges_rollback_deployments_and_clears_retry_only_on_success(self):
+        pending = self.root / 'data/share-retention-pending.json'
+        pending.write_text(json.dumps(self.config))
+        with self.assertRaises(ValueError):
+            self.run_cleanup(verify=ValueError('offline'))
+        self.assertTrue(pending.is_file())
+        self.assertEqual(self.run_cleanup(), ['previous', 'previous2', 'old', 'failed', 'canceled'])
+        self.assertFalse(pending.exists())
+
+    def test_other_project_pending_cleanup_does_not_remove_rollback_deployments(self):
+        pending = self.root / 'data/share-retention-pending.json'
+        pending.write_text(json.dumps({**self.config, 'projectId': 'other'}))
+        self.assertEqual(self.run_cleanup(), ['old', 'failed', 'canceled'])
+        self.assertTrue(pending.is_file())
+
     def test_cli_json_output_resolves_authoritative_production_target(self):
         self.assertEqual(self.run_cleanup(url='}'), ['old', 'failed', 'canceled'])
 

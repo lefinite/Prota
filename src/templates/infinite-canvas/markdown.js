@@ -125,14 +125,44 @@
     const last=source.indexOf('\n',Math.max(start,end>start?end-1:end));
     return [from,last<0?source.length:last];
   }
+  function insideFence(source,from) {
+    let fence=null;
+    for(const line of source.slice(0,from).split('\n')){
+      const marker=line.match(/^\s*(?:>\s*)*(`{3,}|~{3,})/)?.[1];
+      if(!marker)continue;
+      if(!fence)fence=marker;
+      else if(marker[0]===fence[0]&&marker.length>=fence.length)fence=null;
+    }
+    return Boolean(fence);
+  }
+  function listIndentWidth(source,from,line,outdent) {
+    const bullet=line.match(/^( *)[-*+](?: +|$)/);
+    if(!bullet||insideFence(source,from))return 4;
+    const depth=bullet[1].length;
+    if(outdent&&depth>=4){
+      // Existing documents can have a four-space step from the old editor.
+      for(const previous of source.slice(0,from).trimEnd().split('\n').reverse()){
+        if(!previous.trim())continue;
+        const leading=previous.match(/^ */)[0].length;
+        if(leading>=depth)continue;
+        const parent=previous.match(/^( *)(?:[-*+]|\d+[.)]) +/);
+        if(parent&&depth-leading===4)return 4;
+        break;
+      }
+    }
+    return 2;
+  }
   function indent(source,start,end,outdent=false) {
     const [from,to]=linesAt(source,start,end);let offset=from,a=start,b=end;
-    const text=source.slice(from,to).split('\n').map(line=>{
-      const removed=outdent?(line.match(/^(?: {1,4}|\t)/)?.[0].length||0):0;
-      const map=pos=>pos<offset?pos:pos+ (outdent?-Math.min(removed,pos-offset):4);
+    const lines=source.slice(from,to).split('\n');
+    const width=listIndentWidth(source,from,lines[0],outdent);
+    const padding=' '.repeat(width);
+    const text=lines.map(line=>{
+      const removed=outdent?Math.min(width,line.match(/^(?:\t| *)/)[0].length):0;
+      const map=pos=>pos<offset?pos:pos+ (outdent?-Math.min(removed,pos-offset):width);
       a+=map(start)-start;b+=map(end)-end;
       offset+=line.length+1;
-      return outdent?line.slice(removed):'    '+line;
+      return outdent?line.slice(removed):padding+line;
     }).join('\n');
     return {start:from,end:to,text,select:start===end?[a,a]:[a,b]};
   }
@@ -170,20 +200,16 @@
     const from=start===0?0:source.lastIndexOf('\n',start-1)+1;
     const line=source.slice(from,start),whole=source.slice(from,source.indexOf('\n',start)<0?source.length:source.indexOf('\n',start));
     // Fenced code never continues list-looking content.
-    let fence=null;
-    for(const text of source.slice(0,from).split('\n')){
-      const m=text.match(/^\s*(?:>\s*)*(`{3,}|~{3,})/);
-      if(m){if(!fence)fence=m[1];else if(m[1][0]===fence[0]&&m[1].length>=fence.length)fence=null;}
-    }
     const pad=line.match(/^[ \t]*/)[0];
-    if(fence)return {start,end,text:'\n'+pad};
+    if(insideFence(source,from))return {start,end,text:'\n'+pad};
     const match=line.match(/^([ \t]*)((?:> ?)*)(?:(- |\* |\+ |(\d+)([.)]) +)(\[[ xX]\] +)?)?/);
     const [prefix,space,quote,marker,number,delimiter,task]=match;
     if((marker||quote)&&!whole.slice(prefix.length).trim()){
       if(space)return {...indent(source,from,from,true),select:undefined};
       if(marker&&quote)return {start:from,end,text:space+quote};
       if(quote)return {start:from,end,text:space+quote.replace(/> ?$/,'')};
-      return {start:from,end,text:''};
+      // Leave a blank line so the next paragraph cannot continue the previous list item.
+      return {start:from,end:from+whole.length,text:from?'\n':''};
     }
     const next=number?`${Number(number)+1}${delimiter} `:marker||'';
     return {start,end,text:'\n'+space+quote+next+(task?'[ ] ':'')};

@@ -75,9 +75,11 @@ try {
     await wait(() => page.evaluate(() => Boolean(window.shell?.agentProviderPersistenceReady && window.shell?.agentApi)), 'Portal');
 
     await page.evaluate(() => window.shell.toggleAgentConfigModal());
-    await page.locator('#providerCustomList [data-provider-id="integration:magpie"]').click();
+    await page.locator('[data-manage-connection="integration:magpie"]').click();
     await page.locator('.magpie-details [data-magpie="use"]').click();
-    await wait(() => page.evaluate(() => window.shell.agentModelView?.providerBinding?.policy === 'pinned'), 'pinned binding');
+    await wait(() => page.evaluate(() => !window.shell._agentModelSwitching), 'initial model switch finished');
+    assert.equal(await page.evaluate(() => window.shell.agentModelView?.providerBinding?.policy), 'pinned',
+        await page.locator('[role="alert"], .toast').allTextContents());
     await page.evaluate(() => window.shell.magpieClient.choose('follow')); // legacy sessions still follow external changes
     await wait(() => page.evaluate(() => !window.shell._agentModelSwitching), 'model switch complete');
     await page.screenshot({ path: path.join(root, 'magpie-settings.png') });
@@ -93,25 +95,41 @@ try {
     // Use the production rendering and interaction handlers; the server is real.
     await write(anchor, JSON.stringify({ ...managed, model: 'fixture-pinned' }));
     await wait(() => page.evaluate(() => window.shell.agentModelView?.effectiveModel?.modelId === 'fixture-pinned'), 'external follow');
+    const followingSession = await page.evaluate(() => window.shell.createAgentSession({ switchTo: false }));
     await page.evaluate(() => { window.shell.agentModelDropdownOpen = true; window.shell.renderModelDropdown(); });
     await page.setViewportSize({ width: 600, height: 850 });
     assert.equal(await page.locator('.magpie-model-search').count(), 0);
     assert.equal(await page.locator('[data-magpie-refresh], [data-magpie-policy]').count(), 0);
     assert.equal(await page.locator('#agentModelDropdown [data-model-id="fixture-unused"]').count(), 0);
     assert.equal(await page.locator('#agentModelDropdown [data-model-id="fixture-secondary"]').count(), 1);
-    await page.evaluate(() => { window.shell.unifiedSettings.open('models'); window.shell.selectProvider('integration:magpie'); });
-    const orderBefore = await page.locator('[data-magpie-library] [data-model-id]').evaluateAll(nodes => nodes.map(node => node.dataset.modelId));
-    await page.locator('[data-magpie-library] [data-model-id="fixture-model"]').click();
-    assert.deepEqual(await page.locator('[data-magpie-library] [data-model-id]').evaluateAll(nodes => nodes.map(node => node.dataset.modelId)), orderBefore, 'choosing a model keeps the list stable');
-    const chosenRow = page.locator('[data-magpie-library] [data-model-id="fixture-model"]');
-    assert.equal(await chosenRow.evaluate(node => node === document.activeElement), true);
-    await chosenRow.press('Space');
-    assert.equal(await chosenRow.getAttribute('aria-checked'), 'false');
-    await chosenRow.press('Space');
-    assert.equal(await chosenRow.getAttribute('aria-checked'), 'true');
+    await page.evaluate(() => { window.shell.unifiedSettings.open('models'); window.shell.unifiedSettings.connections.open('integration:magpie'); });
+    assert.equal(await page.evaluate(() => {
+        const shell = window.shell;
+        const settings = shell.unifiedSettings;
+        const observer = new MutationObserver(() => {});
+        observer.observe(settings.q('.magpie-details'), { attributes: true, childList: true, subtree: true });
+        observer.observe(settings.q('.us-footer'), { attributes: true, childList: true, subtree: true });
+        shell.magpieClient.renderDetails();
+        shell.renderModelLabel();
+        const writes = observer.takeRecords().length;
+        observer.disconnect();
+        return writes;
+    }), 0, 'unchanged Magpie polls do not redraw the open model catalog or footer');
+    const magpieCatalog = page.locator('[data-magpie-library]');
+    const addModel = magpieCatalog.locator('[data-model-add-toggle]');
+    await addModel.click();
+    await magpieCatalog.locator('[data-model-add=fixture-model]').click();
+    await addModel.click();
+    assert.equal(await magpieCatalog.locator('[data-model-id]').count(), 2);
+    await magpieCatalog.locator('[data-model-remove=fixture-model]').press('Space');
+    assert.equal(await magpieCatalog.locator('[data-model-id=fixture-model]').count(), 0);
+    await addModel.click();
+    await magpieCatalog.locator('[data-model-add=fixture-model]').press('Space');
+    await addModel.click();
+    assert.equal(await magpieCatalog.locator('[data-model-id=fixture-model]').isVisible(), true);
     assert.equal(await page.evaluate(() => window.shell.agentProviderStore.providers.find(p => p.id === 'integration:magpie').enabledModels), undefined, 'Magpie choices remain a draft until saved');
     assert.equal(await page.evaluate(() => window.shell.unifiedSettings.dirtyPanels().includes('models')), true);
-    await page.locator('#providerCustomList [data-provider-id="fixture"]').click();
+    await page.locator('[data-connections-back]').click();
     await page.locator('#usGuard').waitFor({ state: 'visible' });
     await page.locator('[data-us-guard-cancel]').click();
     assert.equal(await page.locator('.magpie-details').isVisible(), true);
@@ -121,7 +139,7 @@ try {
     await page.locator('#agentSaveProviderBtn').click();
     await wait(() => page.evaluate(() => !window.shell.magpieClient.savingModels), 'failed Magpie save settled');
     assert.equal(await page.evaluate(() => window.shell.agentProviderStore.providers.find(p => p.id === 'integration:magpie').enabledModels), undefined);
-    assert.equal(await page.locator('[data-magpie-library] [role=checkbox][aria-checked=true]').count(), 2, 'failed save preserves the draft');
+    assert.equal(await page.locator('[data-magpie-library] [data-model-id]').count(), 2, 'failed save preserves the draft');
     assert.match(await page.locator('#usSaveFeedback').innerText(), /保存失败/);
     await page.unroute('**/api/agent-provider-config', rejectSave);
     await page.locator('#agentSaveProviderBtn').click();
@@ -132,12 +150,21 @@ try {
     const menuBox = await page.locator('#agentModelDropdown').boundingBox();
     assert.ok(menuBox && menuBox.x >= 0 && menuBox.x + menuBox.width <= 600 && menuBox.y >= 0);
     await page.screenshot({ path: path.join(root, 'magpie-model-menu.png') });
-    await page.locator('[data-magpie-model="fixture-model"]').click();
-    await wait(() => page.evaluate(() => window.shell.agentModelView?.providerBinding?.policy === 'pinned'), 'pinned binding');
+    await page.locator('[data-magpie-model="fixture-model"]').press('Enter');
+    await wait(() => page.evaluate(() => !window.shell._agentModelSwitching && window.shell.agentModelView?.providerBinding?.policy === 'pinned'), 'pinned model saved');
     await page.setViewportSize({ width: 1440, height: 1000 });
     await write(anchor, JSON.stringify({ ...managed, model: 'fixture-pinned' }));
     await page.evaluate(() => window.shell.magpieClient.refresh(true));
     assert.equal(await page.evaluate(() => window.shell.agentModelView.effectiveModel.modelId), 'fixture-model');
+    await page.locator('#agentNewSessionBtn').click();
+    await wait(() => page.evaluate(() => !window.shell._agentCreatingSession && window.shell.agentTimelineLoading === false), 'new session created');
+    assert.equal(await page.locator('#agentModelLabel').innerText(), 'fixture-model');
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await wait(() => page.evaluate(() => Boolean(window.shell?.agentProviderPersistenceReady && window.shell?.magpieClient)), 'model preference reloaded');
+    await page.evaluate(id => window.shell.switchAgentSession(id, { awaitRefresh: true }), followingSession);
+    assert.equal(await page.locator('#agentModelLabel').innerText(), 'fixture-pinned', 'the older session still follows Magpie');
+    await page.evaluate(() => window.shell.createAgentSession({ switchTo: true, sessionScope: 'page', awaitRefresh: true }));
+    assert.equal(await page.locator('#agentModelLabel').innerText(), 'fixture-model', 'page session inherits the saved model after reload');
     await page.locator('#agentModelToggle').click();
     await page.locator('[data-reasoning-value="high"]').click();
     await wait(() => page.evaluate(() => window.shell.agentModelView?.providerBinding?.reasoningEffort === 'high'), 'session reasoning');
@@ -153,9 +180,10 @@ try {
     assert.equal(await page.evaluate(() => window.shell.agentProviderStore.providers.filter(p => p.id === 'integration:magpie').length), 1);
     assert.equal(await page.evaluate(() => window.shell.agentProviderStore.providers.find(p => p.id === 'integration:magpie').apiKey), '');
     // A provider's catalog is larger than the subset exposed by the menu.
-    await page.evaluate(() => { window.shell.unifiedSettings.open('models'); window.shell.selectProvider('fixture'); });
-    assert.equal(await page.locator('#agentModelLibrary [role=checkbox][aria-checked=true]').count(), 2);
-    await page.locator('#agentModelLibrary [data-model-id="fixture-secondary"]').click();
+    await page.evaluate(() => { window.shell.unifiedSettings.open('models'); window.shell.unifiedSettings.connections.open('fixture'); });
+    assert.equal(await page.locator('#agentModelLibrary [data-model-id]').count(), 2);
+    await page.locator('#agentModelLibrary [data-model-remove="fixture-secondary"]').click();
+    await page.locator('#agentModelLibrary [data-model-add-toggle]').click();
     await page.locator('#agentModelLibrary .model-library__manual > summary').click();
     const longModel = 'fixture-model-with-a-very-long-name-that-must-remain-fully-readable';
     await page.locator('#agentModelLibrary [name=modelId]').fill(longModel);
@@ -165,13 +193,18 @@ try {
     const saved = JSON.parse(await fs.readFile(path.join(config, 'agent-provider-config.json'), 'utf8')).providers[0];
     assert.deepEqual(saved.enabledModels, ['fixture-model', longModel]);
     assert.ok(saved.models.includes('fixture-unused'));
+    await page.locator('[data-manage-connection=fixture]').click();
+    await page.locator('#agentModelLibrary [data-model-add-toggle]').click();
     await page.locator('#agentModelLibrary [data-model-filter]').fill('a-filter-with-no-results');
     assert.equal(await page.evaluate(() => window.shell.unifiedSettings.dirtyPanels().includes('models')), false);
     await page.locator('#agentModelLibrary [data-model-filter]').fill('');
     await page.route('**/api/agent/fetch-models', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, models: ['fixture-more', 'fixture-second-found'] }) }));
     await page.locator('#agentModelLibrary [data-model-fetch]').click();
-    await page.locator('#agentModelLibrary [data-model-id="fixture-more"]').waitFor();
-    assert.equal(await page.locator('#agentModelLibrary [role=checkbox][aria-checked=true]').count(), 2, 'newly fetched models are not auto-added');
+    const discovered = page.locator('[name=discoveredModel][value=fixture-more]');
+    assert.equal(await discovered.isChecked(), false);
+    await discovered.check();
+    assert.equal(await page.locator('#agentModelLibrary [data-model-id]').count(), 2, 'discovery does not update the model catalog directly');
+    await page.locator('[data-discovery-apply]').click();
     assert.equal(await page.evaluate(() => window.shell.unifiedSettings.dirtyPanels().includes('models')), true);
     assert.equal(JSON.parse(await fs.readFile(path.join(config, 'agent-provider-config.json'), 'utf8')).providers[0].models.includes('fixture-more'), false);
     await page.locator('#agentSaveProviderBtn').click();
@@ -188,10 +221,12 @@ try {
     assert.ok(longMenuBounds.x >= panelBounds.x && longMenuBounds.x + longMenuBounds.width <= panelBounds.x + panelBounds.width, 'menu stays inside the panel without being clipped');
     await page.screenshot({ path: path.join(root, 'long-model-name.png') });
     await longRow.click();
-    await wait(() => page.evaluate(model => window.shell.agentModelView.effectiveModel.modelId === model, longModel), 'direct model selected');
+    await wait(() => page.evaluate(model => !window.shell._agentModelSwitching && window.shell.agentModelView.effectiveModel.modelId === model, longModel), 'direct model saved');
     await page.reload({ waitUntil: 'domcontentloaded' });
     await wait(() => page.evaluate(() => Boolean(window.shell?.agentProviderPersistenceReady && window.shell?.magpieClient)), 'reload ready');
     await page.evaluate(() => window.shell.openAgentWorkbench());
+    await page.evaluate(() => window.shell.createAgentSession({ switchTo: true, awaitRefresh: true }));
+    assert.equal(await page.locator('#agentModelLabel').innerText(), longModel, 'direct model choice also survives reload and new session');
     await page.locator('#agentModelToggle').click();
     assert.equal(await page.locator(`#agentModelDropdown [data-model-id="${longModel}"]`).count(), 1);
     assert.equal(await page.locator('#agentModelDropdown [data-model-id="fixture-unused"]').count(), 0);
@@ -234,8 +269,8 @@ try {
     assert.equal(await page.locator('#agentModelToggle').evaluate(node => node === document.activeElement), true);
     // Updating permissions changes the current session and future default, never other sessions.
     await page.evaluate(() => window.shell.closeAgentInlineDropdowns());
-    const sessionA = await page.evaluate(() => window.shell.createAgentSession({ switchTo: true, title: '权限 A' }));
     await page.evaluate(() => window.shell.updateSdkPermissionMode('default'));
+    const sessionA = await page.evaluate(() => window.shell.createAgentSession({ switchTo: true, title: '权限 A' }));
     const sessionB = await page.evaluate(() => window.shell.createAgentSession({ switchTo: true, title: '权限 B' }));
     assert.equal(await page.evaluate(() => window.shell.getActivePermissionMode()), 'default');
     await page.route('**/sdk/set-permission-mode', route => route.fulfill({ status: 503, contentType: 'application/json', body: '{"message":"permission fixture failure"}' }), { times: 1 });
@@ -244,7 +279,7 @@ try {
     assert.equal(await page.evaluate(() => window.shell.agentProviderStore.defaultPermissionMode), 'default');
     assert.equal(await page.evaluate(() => window.shell.updateSdkPermissionMode('acceptEdits')), true);
     assert.equal(await page.locator('#agentPermissionLabel').innerText(), '自动修改');
-    await page.evaluate(id => window.shell.switchAgentSession(id), sessionA);
+    await page.evaluate(id => window.shell.switchAgentSession(id, { awaitRefresh: true }), sessionA);
     assert.equal(await page.evaluate(() => window.shell.getActivePermissionMode()), 'default', 'existing A retains its permission');
     const sessionC = await page.evaluate(() => window.shell.createAgentSession({ switchTo: true, title: '权限 C' }));
     assert.equal(await page.evaluate(() => window.shell.getActivePermissionMode()), 'acceptEdits', 'new session inherits the last choice, not the opened old session');
@@ -253,14 +288,14 @@ try {
     await page.evaluate(() => window.shell.activateProvider('integration:magpie', { confirmed: true, silent: true }));
     assert.equal(await page.evaluate(() => window.shell.updateSdkPermissionMode('bypassPermissions')), true);
     assert.equal(await page.locator('#agentPermissionLabel').innerText(), '全部允许');
-    await page.evaluate(id => window.shell.switchAgentSession(id), sessionB);
+    await page.evaluate(id => window.shell.switchAgentSession(id, { awaitRefresh: true }), sessionB);
     assert.equal(await page.evaluate(() => window.shell.getActivePermissionMode()), 'acceptEdits');
     await page.reload({ waitUntil: 'domcontentloaded' });
     await wait(() => page.evaluate(() => Boolean(window.shell?.agentProviderPersistenceReady && window.shell?.magpieClient)), 'permission reload');
     await page.evaluate(() => window.shell.openAgentWorkbench());
     await page.evaluate(() => window.shell.createAgentSession({ switchTo: true, title: '权限 D' }));
     assert.equal(await page.evaluate(() => window.shell.getActivePermissionMode()), 'bypassPermissions', 'Magpie permission default survives reload');
-    await page.evaluate(id => window.shell.switchAgentSession(id), sessionC);
+    await page.evaluate(id => window.shell.switchAgentSession(id, { awaitRefresh: true }), sessionC);
     assert.equal(await page.evaluate(() => window.shell.getActivePermissionMode()), 'bypassPermissions');
     await page.locator('#agentModelToggle').click();
     assert.equal(await page.locator('#agentModelToggle > svg.agent-model-toggle__chevron').count(), 1);
@@ -271,9 +306,11 @@ try {
     assert.ok(gaps.length && gaps.every(gap => gap >= 2), 'model row backgrounds have visible separation');
     await page.keyboard.press('Escape');
     // Filtering is view state, while selected IDs are a guarded, saveable draft.
-    await page.evaluate(() => { window.shell.unifiedSettings.open('models'); window.shell.selectProvider('integration:magpie'); });
+    await page.evaluate(() => { window.shell.unifiedSettings.open('models'); window.shell.unifiedSettings.connections.open('integration:magpie'); });
     const library = page.locator('[data-magpie-library]');
-    assert.equal(await library.locator('[data-model-search]').isHidden(), true, 'small catalogs need no search step');
+    await library.locator('[data-model-add-toggle]').click();
+    assert.equal(await library.locator('[data-model-filter]').isVisible(), true, 'model search is available in the add-model picker');
+    await library.locator('[data-model-add-toggle]').click();
     assert.equal(await page.evaluate(() => window.shell.unifiedSettings.dirtyPanels().includes('models')), false);
     assert.equal(await page.locator('.magpie-identity').innerText(), 'Magpie');
     await page.setViewportSize({ width: 390, height: 844 });
@@ -283,7 +320,7 @@ try {
     await fs.unlink(anchor);
     await page.evaluate(() => window.shell.magpieClient.refresh(true));
     assert.equal(await page.locator('[data-magpie-offline]').isVisible(), true);
-    assert.equal(await library.locator('[role=checkbox][aria-checked=true]').count(), 2, 'disconnect does not discard chosen models');
+    assert.equal(await library.locator('[data-model-id]').count(), 2, 'disconnect does not discard chosen models');
     assert.equal(await page.locator('.magpie-install [data-magpie=install]').isVisible(), true);
     await page.screenshot({ path: path.join(root, 'magpie-settings-disconnected.png') });
     assert.deepEqual(errors, []);

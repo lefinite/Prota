@@ -237,7 +237,42 @@ class VercelDeployer:
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, destination)
 
-    def prepare(self, directory, share_files):
+    def restore_published_canvases(self, static):
+        from server.canvas_runtime_package import stage_web_runtime, verify_canvas_snapshot
+        for file in sorted((static / 'shares').glob('*-static.html')):
+            payload = share_payload(file)
+            manifest_file = static / '.mcp' / file.name / 'manifest.json'
+            missing = set()
+            if manifest_file.is_file():
+                manifest = json.loads(manifest_file.read_text())
+                missing = {resource['relativePath'] for resource in manifest['resources'].values()
+                           if resource['source'] == 'content' and not (static / resource['relativePath']).is_file()}
+            pages = payload.get('pages', []) if payload.get('mode') == 'folder' else [payload]
+            for page in pages:
+                entry = page.get('canvasEntryPath')
+                if not entry:
+                    continue
+                entry = safe_relative(entry)
+                version_dir = Path(entry).parent
+                docs_dir = version_dir.parent / 'docs'
+                missing_docs = any(path.startswith(docs_dir.as_posix() + '/') for path in missing)
+                if (static / entry).is_file() and not missing_docs and not any(
+                        path.startswith(version_dir.as_posix() + '/') for path in missing):
+                    continue
+                parts = [payload['projectId'], page.get('pageId') or page.get('id'), page['version']]
+                try:
+                    source = verify_canvas_snapshot(self.root, entry, parts, page.get('canvasRuntimeHash'))
+                    source_root = self.root if source == self.root / version_dir else self.root / 'data/share-archive'
+                    self._copy(source_root, version_dir.as_posix(), static)
+                    if (source_root / docs_dir).is_dir() and (missing_docs or any(
+                            page.get(key) for key in ('documents', 'prdContent', 'diagrams', 'mindmaps'))):
+                        self._copy(source_root, docs_dir.as_posix(), static)
+                    stage_web_runtime(self.root, static, static / version_dir, page, self.app)
+                except (OSError, ValueError) as error:
+                    raise ValueError(f'无法恢复历史分享 {file.name} 的画布快照：{entry}（{error}）') from error
+                logger.warning('已从归档恢复历史分享 %s 的画布快照：%s', file.name, entry)
+
+    def prepare(self, directory, share_files, *, revoke_files=None):
         """Build Output API v3. Only explicitly shared pages enter this snapshot."""
         directory = Path(directory).resolve()
         static = directory / '.vercel/output/static'
@@ -362,6 +397,10 @@ class VercelDeployer:
                 self.freeze_draft(static, name, payload, manifest, policy)
             elif not policy.get('mcpTokenHash'):
                 shutil.rmtree(static / '.mcp' / name, ignore_errors=True)
+        if revoke_files:
+            withdraw_snapshot(static, revoke_files)
+        if previous.is_dir():
+            self.restore_published_canvases(static)
         preserve_previous(previous, static)
         prune_private(static)
         workspace.atomic_json(directory / '.vercel/output/config.json', {'version': 3})
@@ -444,6 +483,23 @@ class VercelDeployer:
                 files = sorted('/' + path.relative_to(isolated).as_posix()
                                for path in isolated.rglob('*') if path.is_file())
             grants.append({**policy, 'entries': ['/shares/' + file.name, '/' + file.name], 'files': files})
+        # Assets may live outside page directories. Keep only the union needed by
+        # remaining links, so expired covers/documents cannot accumulate forever.
+        allowed = {path for grant in grants for path in grant['files']}
+        for grant in grants:
+            if grant.get('mcpSnapshot'):
+                manifest_file = function / 'mcp-context' / grant['mcpSnapshot'] / 'manifest.json'
+                manifest = json.loads(manifest_file.read_text())
+                allowed.update('/' + resource['relativePath'] for resource in manifest['resources'].values()
+                               if resource['source'] == 'content')
+        content = function / 'content'
+        for file in content.rglob('*'):
+            if file.is_file() and '/' + file.relative_to(content).as_posix() not in allowed:
+                file.unlink()
+        for folder in sorted((path for path in content.rglob('*') if path.is_dir()),
+                             key=lambda path: len(path.parts), reverse=True):
+            if not any(folder.iterdir()):
+                folder.rmdir()
         hashes = [grant['mcpTokenHash'] for grant in grants if grant.get('mcpTokenHash')]
         if len(hashes) != len(set(hashes)):
             raise ValueError('MCP 凭证不能用于多条分享，请重新创建分享。')
@@ -498,9 +554,7 @@ class VercelDeployer:
                     return 'https://' + domain
             with tempfile.TemporaryDirectory(prefix='release-', dir=root) as temporary:
                 directory = Path(temporary)
-                static = self.prepare(directory, share_files)
-                if revoke_files:
-                    withdraw_snapshot(static, revoke_files)
+                static = self.prepare(directory, share_files, revoke_files=revoke_files)
                 static = self.prepare_gateway(directory, static, share_files)
                 workspace.atomic_json(directory / '.vercel/project.json', {k: config[k] for k in ['projectId', 'orgId']})
                 node = shutil.which('node')
@@ -537,6 +591,9 @@ class VercelDeployer:
                 if previous.exists():
                     previous.rename(old)
                 saved.rename(previous)
+                if revoke_files:
+                    # Durable retry: rollback deployments still contain the withdrawn bytes.
+                    workspace.atomic_json(self.root / 'data/share-retention-pending.json', config)
                 if old.exists():
                     shutil.rmtree(old)
                 for file in share_files:

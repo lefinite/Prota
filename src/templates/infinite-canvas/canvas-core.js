@@ -115,6 +115,47 @@
     const y = handle.includes("n") ? base.y + base.height - height : handle.includes("s") ? base.y : base.y + (base.height - height) / 2;
     return items.map((n) => ({ id: n.id, x: x + (n.x - base.x) * sx, y: y + (n.y - base.y) * sy, width: n.width * sx, height: n.height * sy }));
   }
+  // Snap only the edges controlled by the resize handle; the opposite anchor stays fixed.
+  function snapResize(base, items, handle, dx, dy, targets, { zoom = 1, keepRatio = false, widthOnly = false } = {}) {
+    const resize = (x, y) => resizeSelection(base, items, handle, x, y, keepRatio);
+    let nodes = resize(dx, dy);
+    const box = bounds(nodes), limit = 6 / zoom;
+    const edgeX = handle.includes("w") ? "w" : handle.includes("e") ? "e" : null;
+    const edgeY = widthOnly ? null : handle.includes("n") ? "n" : handle.includes("s") ? "s" : null;
+    const edge = (b, axis) => axis === "x" ? b.x + (edgeX === "e" ? b.width : 0) : b.y + (edgeY === "s" ? b.height : 0);
+    const candidates = {};
+    for (const axis of ["x", "y"]) {
+      if (!(axis === "x" ? edgeX : edgeY)) continue;
+      let best = limit;
+      const size = axis === "x" ? "width" : "height";
+      for (const target of targets) {
+        for (const value of [target[axis], target[axis] + target[size] / 2, target[axis] + target[size]]) {
+          const distance = Math.abs(value - edge(box, axis));
+          if (distance >= best) continue;
+          let x = dx, y = dy;
+          if (axis === "x") x = value - (edgeX === "w" ? base.x : base.x + base.width);
+          else y = value - (edgeY === "n" ? base.y : base.y + base.height);
+          if (keepRatio) {
+            const scale = axis === "x" ? 1 + x / base.width * (edgeX === "w" ? -1 : 1) : 1 + y / base.height * (edgeY === "n" ? -1 : 1);
+            x = (scale - 1) * base.width * (edgeX === "w" ? -1 : 1);
+            y = (scale - 1) * base.height * (edgeY === "n" ? -1 : 1);
+          }
+          const next = resize(x, y);
+          // A minimum-size clamp must not display a guide the edge cannot reach.
+          if (Math.abs(edge(bounds(next), axis) - value) > 0.001) continue;
+          best = distance;
+          candidates[axis] = { x, y, value, distance, nodes: next };
+        }
+      }
+    }
+    if (keepRatio) {
+      const nearest = Object.values(candidates).sort((a, b) => a.distance - b.distance)[0];
+      if (nearest) nodes = nearest.nodes;
+    } else nodes = resize(candidates.x?.x ?? dx, candidates.y?.y ?? dy);
+    const finalBox = bounds(nodes);
+    const guides = Object.entries(candidates).filter(([axis, candidate]) => Math.abs(edge(finalBox, axis) - candidate.value) < 0.001).map(([axis, candidate]) => [axis, candidate.value]);
+    return { nodes, guides };
+  }
   function placeOverlay({ anchor, width, height, viewport, obstacles = [], placement = "toolbar", margin = 12, gap = 18, adjacent = false }) {
     const limitX = Math.max(margin, viewport.width - width - margin), limitY = Math.max(margin, viewport.height - height - margin);
     const clamp = (x, y) => ({ x: Math.max(margin, Math.min(limitX, x)), y: Math.max(margin, Math.min(limitY, y)), width, height });
@@ -212,7 +253,7 @@
     validate(result);
     return { state: result, conflicts: [...conflicts] };
   }
-  const api = { copy, uid, descendants, roots, locked, bounds, duplicate, duplicateEdges, reparent, validate, resizeSelection, placeOverlay, colorGrid, COLOR_PRESETS, mergeDocuments };
+  const api = { copy, uid, descendants, roots, locked, bounds, duplicate, duplicateEdges, reparent, validate, resizeSelection, snapResize, placeOverlay, colorGrid, COLOR_PRESETS, mergeDocuments };
   root.CanvasCore = api;
   if (typeof module !== "undefined") module.exports = api;
 })(globalThis);

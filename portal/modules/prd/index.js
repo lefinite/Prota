@@ -1995,29 +1995,22 @@ export class PRDModule {
     /**
      * Sends selected text context to Prota Agent
      */
-    askAiAboutSelection(text) {
+    async askAiAboutSelection(text) {
         if (!text) return;
         this.hideFloatingAiBtn();
 
         // Collapse selection
         window.getSelection()?.removeAllRanges();
 
-        // Open workbench
-        this.host.openAgentWorkbench?.();
-
-        // Set context in host
-        if (typeof this.host.setAgentPrdContext === 'function') {
-            this.host.setAgentPrdContext('selection', 'PRD 选区', text);
-        }
-        if (this.host.agentInput) {
-            this.host.agentInput.focus();
-        }
+        if (!await this.host.openPageAgentWorkbench()) return;
+        this.host.setAgentPrdContext('selection', 'PRD 选区', text);
+        this.host.agentInput?.focus();
     }
 
     /**
      * Sends the entire PRD document as context to Prota Agent
      */
-    askAiAboutWholePrd() {
+    async askAiAboutWholePrd() {
         const state = this.manager.state;
         if (state.status !== 'ready') return;
 
@@ -2025,17 +2018,10 @@ export class PRDModule {
         const content = state.editMode ? (state.draftContent || '') : (state.content || '');
         if (!content.trim()) return;
 
-        // Open workbench
-        this.host.openAgentWorkbench?.();
-
-        // Set context in host
         const docName = this.manager.getPrdDocumentLabel(state.path);
-        if (typeof this.host.setAgentPrdContext === 'function') {
-            this.host.setAgentPrdContext('whole', docName, content);
-        }
-        if (this.host.agentInput) {
-            this.host.agentInput.focus();
-        }
+        if (!await this.host.openPageAgentWorkbench()) return;
+        this.host.setAgentPrdContext('whole', docName, content);
+        this.host.agentInput?.focus();
     }
 
     /**

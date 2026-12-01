@@ -85,3 +85,36 @@ test('fixed facing ports connect across narrow gaps without penetrating physical
   for(let i=1;i<r.points.length;i++)for(const n of nodes)assert.ok(!R.intersects(r.points[i-1],r.points[i],n));
  }
 });
+
+function onLine(r){
+ const c={x:r.label.x+r.label.width/2,y:r.label.y+r.label.height/2};
+ return r.points.slice(1).some((b,i)=>{const a=r.points[i];return a.x===b.x?Math.abs(c.x-a.x)<.01&&c.y>=Math.min(a.y,b.y)&&c.y<=Math.max(a.y,b.y):Math.abs(c.y-a.y)<.01&&c.x>=Math.min(a.x,b.x)&&c.x<=Math.max(a.x,b.x);});
+}
+test('crowded and long labels always stay centered on their own line',()=>{
+ const nodes=[board('a',0,0),board('b',250,0),board('c',0,250),board('d',250,250)];
+ const edges=[edge('e1','a','b','很长的条件说明'.repeat(12)),edge('e2','a','d'),edge('e3','c','b')];
+ for(const r of R.routeEdges(nodes,edges)){assert.ok(!r.unroutable);assert.ok(r.label);assert.ok(onLine(r));}
+});
+test('independent text across a line does not reroute or hide it',()=>{
+ const nodes=[board('a',0,0),board('b',600,0)],e=edge('e','a','b','');
+ const before=R.routeEdges(nodes,[e])[0];
+ const text={id:'caption',type:'text',x:200,y:40,width:400,height:120,text:'继续'};
+ assert.deepEqual(R.routeEdges([...nodes,text],[e])[0].points,before.points);
+});
+test('line width validates, merges and duplicates independently',()=>{
+ const base={schemaVersion:1,revision:0,viewport:{x:0,y:0,zoom:1},nodes:[board('a',0,0),board('b',600,0)],edges:[{...edge('e','a','b'),strokeWidth:4}]};
+ C.validate(base);const copies=C.duplicate(base.nodes,['a','b']);assert.equal(C.duplicateEdges(base.edges,copies.mapping)[0].strokeWidth,4);
+ for(const width of [0,11,NaN,'4'])assert.throws(()=>C.validate({...base,edges:[{...base.edges[0],strokeWidth:width}]}));
+ const local=structuredClone(base),remote=structuredClone(base);local.edges[0].strokeWidth=6;remote.edges[0].label='改文案';
+ assert.equal(C.mergeDocuments(base,local,remote).state.edges[0].strokeWidth,6);
+});
+
+test('control page identities survive share roots, preview roots and extracted ZIP paths',()=>{
+ const identity=pathname=>JSON.stringify([pathname,'#login',['手机号登录','login-form']]);
+ const local=identity('/src/pages/demo/login/v1/boards/sms/index.html');
+ for(const pathname of ['/__prota_canvas/hash/src/pages/demo/login/v1/boards/sms/index.html','/preview/revision/boards/sms/index.html','/Users/test/Downloads/demo/v1/boards/sms/index.html','boards/sms/index.html'])assert.equal(R.portablePageKey(identity(pathname)),R.portablePageKey(local));
+ assert.notEqual(R.portablePageKey(identity('/boards/password/index.html')),R.portablePageKey(local));
+ assert.notEqual(R.portablePageKey(JSON.stringify(['boards/sms/index.html','#other',['手机号登录','login-form']])),R.portablePageKey(local));
+ assert.notEqual(R.portablePageKey(JSON.stringify(['boards/sms/index.html','#login',['另一业务状态']])),R.portablePageKey(local));
+ for(const value of ['bad','null','[]','["/outside/index.html","",[]]'])assert.equal(R.portablePageKey(value),null);
+});

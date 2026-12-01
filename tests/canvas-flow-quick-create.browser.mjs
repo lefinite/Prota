@@ -68,18 +68,8 @@ try{
  await page.keyboard.press('Escape');await page.keyboard.press('ControlOrMeta+z');assert.equal(await snapshot(),hoverSnap);
  await page.keyboard.down('Shift');await selectNode('p');const qc=await center('q');await page.mouse.click(qc.x,qc.y);await page.keyboard.up('Shift');
  assert.equal((await page.evaluate(()=>protaCanvas.getSelection())).length,2);assert.equal(await dots.count(),0,'multi-selection hides dots');
- // Notes offer flowchart creation; locked objects stay without dots.
- for(const [id,count] of [['lk',0],['n1',4]]){await page.keyboard.press('Escape');const c=await center(id);await page.mouse.click(c.x,c.y);await page.waitForTimeout(80);assert.equal(await dots.count(),count,id+' dots');}
- // Non-flow objects ask before creating; cancel leaves the canvas untouched.
- for (const id of ['n1','bd']) {
-  await fitTo([id]); await selectNode(id); const before=await snapshot(),dot=await dotCenter('right');
-  await page.mouse.click(dot.x,dot.y); await picker.waitFor({state:'visible'});
-  assert.equal(await snapshot(),before,'opening the picker does not clone '+id);
-  await picker.getByRole('menuitem',{name:'判断',exact:true}).click();
-  assert.equal((await state()).nodes.at(-1).flowShape,'decision');
-  assert.equal((await state()).edges.at(-1).fromInstanceId,id);
-  await page.keyboard.press('Escape');await page.keyboard.press('ControlOrMeta+z');assert.equal(await snapshot(),before);
- }
+ await selectNode('lk');
+ assert.equal(await dots.count(),0,'locked flowchart shapes do not show quick dots');
  // The shape tool is absent; node fills and property colors use the shared palette.
  assert.equal(await page.locator('#add-shape').count(),0);
  for (const [id,label,color] of [['n1','颜色','#ffd9d2'],['p','颜色','#d4ecec']]) {
@@ -367,7 +357,7 @@ try{
  assert.equal(await page.evaluate(s=>document.querySelector(s).getAttribute('stroke-dasharray'),lineSel),'8 6','a custom color keeps the dash pattern');
  // The active custom cell uses the same selected ring as an active preset: accent tight to the edge.
  await tools.locator('.connection-color').click();await palette.waitFor({state:'visible'});
- assert.equal(await palette.locator('.color-custom').evaluate(el=>getComputedStyle(el).boxShadow),'rgb(255, 255, 255) 0px 0px 0px 2px inset, rgb(87, 101, 206) 0px 0px 0px 2px','selected ring matches the presets');
+ assert.equal(await palette.locator('.color-custom').evaluate(el=>getComputedStyle(el).boxShadow),'rgb(255, 255, 255) 0px 0px 0px 2px inset, rgb(99, 102, 241) 0px 0px 0px 2px','selected ring matches the product accent');
 
  await page.keyboard.press('Escape');
  // Select mode has no connection ports any more; the L tool keeps its own hover points.
@@ -379,26 +369,35 @@ try{
  await press('Escape');
  console.log('PASS lines default to gray; presets and a custom color restyle them; hover ports only in the L tool');
 
- // 10. Boards: hovering their content shows the dots, the top dot clears the title, and a click
- //     asks which shape to add instead of duplicating the board.
- await fitTo(['bd']);await page.keyboard.press('Escape');snap=await snapshot();
- await page.locator('.node[data-id="bd"] iframe').waitFor();
- {const frame=await page.locator('.node[data-id="bd"] iframe').boundingBox();await page.mouse.move(frame.x+frame.width/2,frame.y+frame.height/2,{steps:3});}
- await page.waitForFunction(()=>document.querySelectorAll('.flow-quick-dot[data-node-id="bd"]').length===4);
- assert.equal(await page.locator('.flow-quick-dot[data-node-id="bd"][data-side=right]').getAttribute('aria-label'),'向右添加图形，拖动可连线');
- {const title=await page.locator('.node[data-id="bd"] > .node-title').boundingBox(),top=await page.locator('.flow-quick-dot[data-node-id="bd"][data-side=top] .dot-hit').boundingBox();
-  assert.ok(top.y+top.height<=title.y,`the top dot clears the board title: ${top.y+top.height} vs ${title.y}`);}
- {const dot=await page.locator('.flow-quick-dot[data-node-id="bd"][data-side=right] .dot-hit').boundingBox();
-  await page.mouse.move(dot.x+dot.width/2,dot.y+dot.height/2,{steps:6});await page.mouse.click(dot.x+dot.width/2,dot.y+dot.height/2);}
- await picker.waitFor({state:'visible'});assert.equal(await snapshot(),snap,'a board dot click writes nothing before a choice');
- {const box=await picker.boundingBox(),board=await page.locator('.node[data-id="bd"]').boundingBox();assert.ok(box.x>=board.x+board.width,'the panel opens beside the dot, off the board');}
- if(shots)await page.screenshot({path:'/tmp/prota-flow-quick-board.png'});
- await picker.getByRole('menuitem',{name:'判断',exact:true}).click();await picker.waitFor({state:'hidden'});
- {const now=await state(),made=now.nodes.at(-1),edge=now.edges.at(-1),board=now.nodes.find(n=>n.id==='bd');
-  assert.deepEqual([made.flowShape,edge.fromInstanceId,edge.toInstanceId,edge.fromPort,edge.toPort],['decision','bd',made.id,'right','left']);
-  assert.ok(made.x>=board.x+board.width+24,'the new step sits beside the board');}
- await page.keyboard.press('Escape');await page.keyboard.press('ControlOrMeta+z');assert.equal(await snapshot(),snap);
- console.log('PASS boards show dots on hover, keep the title clear, and ask which shape to add');
+ for (const [width,height] of [[1440,1000],[1024,768],[860,768]]) {
+  await page.setViewportSize({width,height});
+  await fitTo(['p']);await selectNode('p');
+  assert.equal(await dots.count(),4,'selected flowchart shape keeps four quick dots');
+  const toolbar=page.locator('#selection-tools');
+  const flowToolbar=await toolbar.boundingBox();
+  for(const hit of await page.locator('.flow-quick-dot .dot-hit').all()){
+   const dot=await hit.boundingBox();
+   assert.ok(!overlaps(flowToolbar,dot,0),`toolbar clears quick dots at ${width}px`);
+  }
+  for (const id of ['n1','bd']) {
+   await press('Escape');await fitTo([id]);
+   if(id==='bd')await page.locator('.node[data-id="bd"] iframe').waitFor();
+   const position=await center(id);
+   await page.mouse.move(position.x,position.y,{steps:3});
+   assert.equal(await dots.count(),0,`${id} does not show dots on hover at ${width}px`);
+   await selectNode(id);
+   assert.equal(await dots.count(),0,`${id} does not show dots on selection at ${width}px`);
+   assert.ok(await picker.isHidden());
+   const tools=await toolbar.boundingBox(),node=await page.locator(`.node[data-id="${id}"]`).boundingBox();
+   const gap=Math.max(node.y-tools.y-tools.height,tools.y-node.y-node.height);
+   assert.ok(gap>=14&&gap<=38,`${id}: toolbar stays close at ${width}px (gap ${gap})`);
+   const title=await page.locator(`.node[data-id="${id}"] > .node-title`).boundingBox();
+   if(title)assert.ok(!overlaps(tools,title,0),`${id}: toolbar clears its title at ${width}px`);
+  }
+  if(shots)await page.screenshot({path:`/tmp/prota-flow-quick-board-hidden-${width}.png`});
+ }
+ await page.setViewportSize({width:1440,height:1000});
+ console.log('PASS flowchart shapes keep quick dots; notes and boards show none on hover or selection');
 
  // Style changes apply to both creation paths, including a custom color on a dashed line.
  await fitTo(['p','r']);

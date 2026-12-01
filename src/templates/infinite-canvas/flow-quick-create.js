@@ -1,5 +1,5 @@
-// Quick create: four dots float outside the hovered or selected object. Click a dot to add the
-// same flowchart step in that direction (all other objects open the flowchart panel),
+// Quick create: four dots float outside the hovered or selected flowchart shape. Click a dot to add the
+// same flowchart step in that direction,
 // drag it onto an object to connect, or drop it on blank canvas to pick a shape.
 // Every write is one host.mutate: a node and its edge share one undo record.
 (function(root) {
@@ -16,8 +16,6 @@
   const edgeId = () => 'e_' + crypto.randomUUID().replaceAll('-', '');
   const overlap = (a, b, m = 24) => a.x < b.x + b.width + m && a.x + a.width + m > b.x && a.y < b.y + b.height + m && a.y + a.height + m > b.y;
   const contains = (a, b) => b.x >= a.x && b.y >= a.y && b.x + b.width <= a.x + a.width && b.y + b.height <= a.y + a.height;
-  // Only flowchart steps duplicate on click; all other objects ask which flowchart step to add.
-  const duplicable = n => Boolean(n.flowShape && root.CanvasFlowShapes.has(n.flowShape));
   const isFlow = (n, F) => Boolean(n.flowShape && F.has(n.flowShape));
 
   // Pure placement: collision-free candidates around the source side whose edge routes.
@@ -54,7 +52,7 @@
       .map((r, order) => ({ ...r, cost: (ideal ? Math.hypot(r.x + node.width / 2 - ideal.x, r.y + node.height / 2 - ideal.y) * 1000 : 0) + order }))
       .sort((a, b) => a.cost - b.cost);
   }
-  function findPlacement(doc, source, node, side, drop, F = root.CanvasFlowShapes, R = root.CanvasConnections) {
+  function findPlacement(doc, source, node, side, drop, F = root.CanvasFlowShapes, R = root.CanvasConnections, connection = {}) {
     const blocking = obstacles(doc, source);
     let routed = 0;
     for (const rect of candidates(doc, source, node, side, drop, F)) {
@@ -63,7 +61,7 @@
       // Routing is the expensive check; a bounded number of free slots keeps a drop responsive.
       if (++routed > 48) break;
       for (const toPort of [OPPOSITE[side], 'auto']) {
-        const route = R.routeEdges(doc.nodes.concat([placed]), [{ id: 'probe', fromInstanceId: source.id, toInstanceId: placed.id, fromPort: side, toPort }], { zoom: doc.viewport.zoom })[0];
+        const route = R.routeEdges(doc.nodes.concat([placed]), [{ id: 'probe', fromInstanceId: source.id, toInstanceId: placed.id, fromPort: side, toPort, fromAnchor: connection.fromAnchor }], { zoom: doc.viewport.zoom, resolveAnchor: connection.resolveAnchor })[0];
         if (route && !route.unroutable && route.points.length) return { x: placed.x, y: placed.y, toPort };
       }
     }
@@ -97,11 +95,13 @@
     panel.setAttribute('role', 'menu'); panel.setAttribute('aria-label', '插入图形'); panel.hidden = true; document.body.append(panel);
     // idle → press → (click | drag) → (connect | choose) → idle. Only `choose` keeps a pending
     // source in memory while the panel is open; nothing is written before a shape is chosen.
+    let pendingConnection = null;
+    const placementFor = (doc, source, node, side, drop) => findPlacement(doc, source, node, side, drop, F, R, {fromAnchor: pendingConnection?.fromAnchor, resolveAnchor: host.resolveAnchor});
     let mode = 'idle', sourceId = null, side = 'right', pointerId = null, pointerKind = 'mouse', start = null, last = null, frame = 0;
     let hovered = null, dotted = null, dottedLift = 0, signature = '', invoker = null, menuWorld = null, lastUsed = -Infinity, pendingArrow = null, keyboardNav = false;
     const stateNode = id => host.state().nodes.find(n => n.id === id && n.type !== 'group' && !n.hidden);
     const editable = n => Boolean(n) && host.canEdit() && !host.blocked(n);
-    const dottable = n => Boolean(n && !n.hidden && n.type !== 'group') && editable(n);
+    const dottable = n => editable(n) && !n.hidden && n.type !== 'group' && isFlow(n, F);
     const anchor = (n, s) => R.outlinePoint(n, s);
     const zoomOf = () => host.state().viewport.zoom;
     const nodeEls = () => world.querySelectorAll('.node');
@@ -175,14 +175,14 @@
       if (dx || dy) host.nudgeViewport?.(dx, dy);
     }
     function commit(fromId, fromSide, node, drop) {
-      const doc = host.state(), source = stateNode(fromId);
+      const doc = host.state(), source = stateNode(fromId), connection = pendingConnection;
+      const placement = source && placementFor(doc, source, node, fromSide, drop);
       reset();
-      if (!dottable(source)) return host.notice?.('源对象已不可编辑');
+      if (!(connection ? editable(source) : dottable(source))) return host.notice?.('源对象已不可编辑');
       if (doc.nodes.length >= 1000 || (doc.edges?.length || 0) >= 10000) return host.notice?.('画布对象已达上限，无法继续添加');
-      const placement = findPlacement(doc, source, node, fromSide, drop);
       if (!placement) return host.notice?.('附近没有可连接的空位，请先挪开相邻对象');
       node.x = placement.x; node.y = placement.y;
-      const edge = { id: edgeId(), fromInstanceId: source.id, toInstanceId: node.id, fromPort: fromSide, toPort: placement.toPort, label: '', kind: 'main', ...host.connectionStyle?.() };
+      const edge = { id: edgeId(), fromInstanceId: source.id, toInstanceId: node.id, fromPort: fromSide, toPort: placement.toPort, ...(connection?.fromAnchor ? {fromAnchor:connection.fromAnchor} : {}), label: '', kind: 'main', ...host.connectionStyle?.() };
       host.mutate(d => { d.nodes.push(node); (d.edges ||= []).push(edge); });
       keepVisible(node);
       host.select(node.id);
@@ -231,7 +231,7 @@
     // Drop every transient: preview, capture, pending source and the panel. No data changes.
     function reset() {
       const pending = mode !== 'idle';
-      mode = 'idle'; sourceId = null; side = 'right'; start = null; last = null; pendingArrow = null;
+      mode = 'idle'; pendingConnection = null; sourceId = null; side = 'right'; start = null; last = null; pendingArrow = null;
       releasePointer(); clearPreview(); closePanel(pending);
       signature = ''; renderDots();
     }
@@ -247,19 +247,18 @@
       if (sig === signature) return;
       signature = sig; dots.replaceChildren();
       if (!node) return;
-      const action = duplicable(node) ? '添加同类图形' : '添加图形';
       for (const s of SIDES) {
         // Dots float a constant 24px beyond the outline, clear of the selection frame's handles;
         // the connection itself still starts on the outline.
         const p = dotPoint(node, s, lift), turn = { right: 0, bottom: 90, left: 180, top: 270 }[s];
-        const g = make('g', { class: 'flow-quick-dot', 'data-side': s, 'data-node-id': node.id, role: 'button', 'aria-label': `向${SIDE_LABELS[s]}${action}，拖动可连线` });
+        const g = make('g', { class: 'flow-quick-dot', 'data-side': s, 'data-node-id': node.id, role: 'button', 'aria-label': `向${SIDE_LABELS[s]}添加同类图形，拖动可连线` });
         g.append(make('circle', { class: 'dot-hit', cx: p.x, cy: p.y, r: DOT_HIT / zoom }), make('circle', { class: 'dot-core', cx: p.x, cy: p.y, r: 4.5 / zoom }),
           make('path', { class: 'dot-arrow', d: `M${p.x - 3 / zoom} ${p.y - 4.5 / zoom}L${p.x + 2.5 / zoom} ${p.y}L${p.x - 3 / zoom} ${p.y + 4.5 / zoom}`, transform: `rotate(${turn} ${p.x} ${p.y})` }));
         dots.append(g);
       }
     }
     function sync() {
-      if (mode === 'choose' && (!dottable(stateNode(sourceId)) || host.tool() !== 'select')) return cancel();
+      if (mode === 'choose' && (!(pendingConnection ? editable(stateNode(sourceId)) : dottable(stateNode(sourceId))) || host.tool() !== 'select')) return cancel();
       if ((mode === 'press' || mode === 'drag') && (!host.canEdit() || host.tool() !== 'select')) return cancel();
       if (!panel.hidden && mode === 'idle' && !host.canEdit()) closePanel(false);
       if (hovered && !hoverAllowed()) hovered = null;
@@ -297,12 +296,8 @@
       const from = sourceId, fromSide = side, at = { clientX: e.clientX, clientY: e.clientY };
       if (mode === 'press') {
         const source = stateNode(from);
-        if (!source) return reset();
-        if (duplicable(source)) return commit(from, fromSide, cloneNode(source), null);
-        // Boards, text and images: choose the shape to add on this side, beside the dot.
-        const dot = dots.querySelector(`[data-side="${fromSide}"] .dot-hit`)?.getBoundingClientRect();
-        releasePointer(); mode = 'choose'; sourceId = from; side = fromSide; pendingArrow = null; drawPending();
-        return openBeside(dot || { left: at.clientX, top: at.clientY, width: 0, height: 0 }, fromSide);
+        if (!dottable(source)) return reset();
+        return commit(from, fromSide, cloneNode(source), null);
       }
       if (mode !== 'drag') return;
       const hit = nodeAt(at);
@@ -359,10 +354,10 @@
       if (mode !== 'choose') return;
       const doc = host.state(), source = stateNode(sourceId);
       if (!id || !source) return drawPending();
-      const node = buildNode(source, id, false), spot = findPlacement(doc, source, node, side, menuWorld);
+      const node = buildNode(source, id, false), spot = placementFor(doc, source, node, side, menuWorld);
       if (!spot) return drawPending();
       const placed = { ...node, x: spot.x, y: spot.y };
-      const route = R.routeEdges(doc.nodes.concat([placed]), [{ id: 'preview', fromInstanceId: source.id, toInstanceId: placed.id, fromPort: side, toPort: spot.toPort }], { zoom: doc.viewport.zoom })[0];
+      const route = R.routeEdges(doc.nodes.concat([placed]), [{ id: 'preview', fromInstanceId: source.id, toInstanceId: placed.id, fromPort: side, toPort: spot.toPort, fromAnchor:pendingConnection?.fromAnchor }], { zoom: doc.viewport.zoom, resolveAnchor:host.resolveAnchor })[0];
       const outline = make('g', { class: 'flow-shape-preview', transform: `translate(${placed.x} ${placed.y})` });
       for (const d of outlineOf(placed)) outline.append(make('path', { d, 'vector-effect': 'non-scaling-stroke' }));
       preview.replaceChildren(...(route?.points.length ? [arrow(route.points)] : []), outline);
@@ -377,25 +372,16 @@
       closePanel(false);
       host.insert?.(id, at);
     }
-    function openPanel(x, y, world, focusTarget, flip = true) {
+    function openPanel(x, y, world, focusTarget) {
       if (!panel.children.length) buildPanel();
       invoker = focusTarget; menuWorld = world; keyboardNav = false;
       panel.hidden = false;
       const width = panel.offsetWidth, height = panel.offsetHeight;
       // Open beside the drop point; flip left/up when the panel would leave the viewport.
-      const left = flip && x + width + 8 > innerWidth ? x - width - 24 : x, top = flip && y + height + 8 > innerHeight ? y - height - 24 : y;
+      const left = x + width + 8 > innerWidth ? x - width - 24 : x, top = y + height + 8 > innerHeight ? y - height - 24 : y;
       panel.style.left = Math.max(8, Math.min(innerWidth - width - 8, left)) + 'px';
       panel.style.top = Math.max(8, Math.min(innerHeight - height - 8, top)) + 'px';
       panel.querySelector('button')?.focus({ preventScroll: true });
-    }
-    // A clicked dot opens the panel on its own side, so the panel never covers the object.
-    function openBeside(rect, s) {
-      if (!panel.children.length) buildPanel();
-      panel.hidden = false;
-      const width = panel.offsetWidth, height = panel.offsetHeight, cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2, gap = rect.width / 2 + 6;
-      const x = s === 'right' ? cx + gap : s === 'left' ? cx - gap - width : cx - width / 2;
-      const y = s === 'bottom' ? cy + gap : s === 'top' ? cy - gap - height : cy - height / 2;
-      openPanel(x, y, null, null, false);
     }
     // Grid keyboard navigation; Enter/Space activate the focused native button.
     panel.addEventListener('keydown', e => {
@@ -408,9 +394,17 @@
     renderDots();
     return {
       sync, cancel,
+      openFromConnection(connection) {
+        reset();
+        const source=stateNode(connection.fromId);
+        if(!editable(source))return;
+        mode='choose';sourceId=source.id;side=connection.fromPort==='auto'?'right':connection.fromPort;pendingConnection=connection;
+        const end=R.outlinePoint(connection.sourceBox,side),drop=connection.drop;
+        pendingArrow=side==='left'||side==='right'?[end,{x:(end.x+drop.x)/2,y:end.y},{x:(end.x+drop.x)/2,y:drop.y},drop]:[end,{x:end.x,y:(end.y+drop.y)/2},{x:drop.x,y:(end.y+drop.y)/2},drop];
+        lastUsed=performance.now();drawPending();openPanel(connection.client.x+12,connection.client.y+12,drop,null);
+      },
       dottedNode: () => dotted,
-      // Board iframes swallow pointer events; the editor reports which board the pointer is over.
-      hover: id => setHovered(hoverAllowed() && dottable(stateNode(id)) ? id : null),
+      clearHover: () => setHovered(null),
       // Screen rects of the dot hit areas; floating toolbars avoid covering them.
       dotRects: () => [...dots.querySelectorAll('.dot-hit')].map(dot => dot.getBoundingClientRect()),
       isActive: () => mode !== 'idle' || !panel.hidden,

@@ -13,7 +13,7 @@ import {previewCacheRoot} from '../server/preview/config.mjs';
 
 const app=process.cwd(),temp=await fs.mkdtemp(path.join(os.tmpdir(),'canvas-shared-browser-'));
 const root=path.join(temp,'workspace'),testapp=path.join(temp,'application');
-let browser,bridge,gateway;let logs='';
+let browser,bridge,gateway,releaseStartup;let logs='';
 try {
  for(const relative of ['src/templates/infinite-canvas','src/templates/infinite-canvas-document','src/canvas-runtime','portal']) await fs.cp(path.join(app,relative),path.join(testapp,relative),{recursive:true});
  const fixture=JSON.parse(execFileSync('python3',['-c',`
@@ -30,6 +30,11 @@ for page in ['a','b']: make_canvas(root,page)
 make_canvas(root,'legacy',legacy=True)
 make_canvas(root,'legacy-preview',legacy=True)
 a=root/'src/pages/demo/a/v1'
+# Persist an old absolute-path anchor to exercise compatibility without rewriting business data.
+file=a/'canvas-data.js';doc=json.loads(file.read_text().split('=',1)[1].strip().removesuffix(';'))
+anchor={'selector':'button','tag':'BUTTON','text':'Business action','page':json.dumps(['/src/pages/demo/a/v1/boards/home/index.html','',[]],separators=(',',':')),'src':'boards/home/index.html'}
+doc['edges']=[{'id':'anchored','fromInstanceId':'home','toInstanceId':'rect','fromPort':'right','toPort':'left','label':'继续','fromAnchor':anchor}]
+file.write_text('window.PROTA_CANVAS = '+json.dumps(doc)+';')
 (a/'scene-nav.js').write_text("if(!window.protaCanvas)throw Error('business extension must load after runtime');const nav=document.createElement('button');nav.id='scene-nav';nav.textContent='Scene navigation';nav.style.cssText='position:fixed;bottom:10px;left:200px;z-index:1000';nav.onclick=()=>nav.textContent='Contents scene';document.body.append(nav);")
 (a/'index.html').write_text((a/'index.html').read_text().replace('</body>','<script src="./scene-nav.js"></script></body>'))
 (root/'data').mkdir();(root/'shares').mkdir();(root/'workspace.json').write_text(json.dumps({'id':'shared-test','formatVersion':1}))
@@ -70,6 +75,11 @@ print(json.dumps({'content':str(content),'entry':payload['canvasEntryPath'],'has
  // New pages contain the document only.
  const created=await (await fetch(base+'/api/create-page',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({projectId:'demo',template:'infinite-canvas'})})).json();assert.equal(created.status,'success');
  const names=await fs.readdir(path.join(root,'src/pages/demo',created.pageId,'v1'));assert.deepEqual(names.sort(),['canvas-data.js','index.html']);
+ const emptyAuthor=await context.newPage();await emptyAuthor.goto(base+`/src/pages/demo/${created.pageId}/v1/index.html`);await wait(emptyAuthor);
+ assert.equal(await emptyAuthor.locator('#first-board').isVisible(),true,'author still sees add-board on a real empty canvas');
+ assert.equal(await emptyAuthor.locator('#empty-agent').isVisible(),true,'author still sees Agent on a real empty canvas');
+ assert.equal(await emptyAuthor.locator('.creation-tools').isVisible(),true,'author toolbar becomes available after initialization');
+ await emptyAuthor.close();
  for(const suffix of ['app.js','styles.css','runtime-manifest.js']){const get=await fetch(base+'/src/pages/demo/a/v1/__prota_runtime/'+suffix);const head=await fetch(get.url,{method:'HEAD'});assert.equal(head.status,200);assert.equal(head.headers.get('content-length'),get.headers.get('content-length'));assert.match(head.headers.get('cache-control'),/no-store/);}
  for(const suffix of ['secret.env','%252e%252e/app.js'])assert.equal((await fetch(base+'/src/pages/demo/a/v1/__prota_runtime/'+suffix)).status,404);
  // Updating the inspector must not reload business iframes or leak their CSS.
@@ -98,12 +108,42 @@ print(json.dumps({'content':str(content),'entry':payload['canvasEntryPath'],'has
  gateway=createServer(createShareHandler(manifest,fixture.content,{secureCookies:false}));await new Promise(r=>gateway.listen(0,'127.0.0.1',r));
  const origin=`http://127.0.0.1:${gateway.address().port}`,runtime='/__prota_runtime/'+fixture.hash+'/boot.js';
  assert.equal((await fetch(origin+runtime)).status,404,'runtime requires the share session');
- const shared=await context.newPage();await shared.goto(origin+'/shares/a-v1-static.html');await shared.locator('input[name=password]').fill('test-pass');await shared.locator('button[type=submit]').click();
+ const shared=await context.newPage();
+ let startupRequested;
+ const startupRequest=new Promise(resolve=>startupRequested=resolve),startupGate=new Promise(resolve=>releaseStartup=resolve);
+ await shared.route('**/app.js*',async route=>{if(route.request().url().includes('/__prota_runtime/')){startupRequested();await startupGate;}await route.continue();});
+ await shared.goto(origin+'/shares/a-v1-static.html');await shared.locator('input[name=password]').fill('test-pass');await shared.locator('button[type=submit]').click({noWaitAfter:true});
+ await startupRequest;
+ const starting=shared.frames().find(f=>f.url().includes('__prota_canvas/'));
+ await starting.waitForFunction(()=>document.querySelector('link[href*="styles.css"]')?.sheet);
+ const startupCDP=await context.newCDPSession(shared);
+ for(const width of [1440,1024,860]){
+  await shared.setViewportSize({width,height:900});
+  const startupImage=await startupCDP.send('Page.captureScreenshot');await fs.writeFile(`/tmp/prota-share-startup-${width}.png`,Buffer.from(startupImage.data,'base64'));
+  assert.equal(await starting.locator('#empty').isVisible(),false,'share never paints the author empty state while runtime loads');
+  assert.equal(await starting.locator('#first-board').isVisible(),false,'share never paints add-board during initialization');
+  assert.equal(await starting.locator('#empty-agent').isVisible(),false,'share never paints the Agent action during initialization');
+  assert.equal(await starting.locator('.creation-tools').isVisible(),false,'share hides author toolbar before app initialization');
+ }
+ await startupCDP.detach();
+ releaseStartup();
+
  await shared.frameLocator('#mainIframe').locator('#stage').waitFor();
  const canvas=shared.frames().find(f=>f.url().includes('__prota_canvas/'));await canvas.waitForFunction(()=>protaCanvas?.shellFormat==='shared-v1');
  await canvas.locator('#scene-nav').waitFor();
  assert.equal(await canvas.evaluate(()=>protaCanvas.runtimeHash),fixture.hash,'published runtime stays pinned after local update');
  await canvas.frameLocator('.node[data-id=home] iframe').locator('button').waitFor();
+ await canvas.waitForFunction(()=>protaCanvas.connections.getRoutes().find(r=>r.id==='anchored')?.points.length>0);
+ assert.equal(await canvas.locator('.connection-line').count(),1,'legacy control anchor survives real frozen share path');
+ for(const width of [1440,1024,860]){
+  await shared.setViewportSize({width,height:900});
+  await canvas.evaluate(()=>protaCanvas.focus(['home','rect']));
+  await canvas.waitForFunction(()=>protaCanvas.connections.getRoutes().find(r=>r.id==='anchored')?.points.length>0);
+  await shared.waitForTimeout(220);
+  assert.equal(await canvas.locator('.connection-line').count(),1,'share resize/focus keeps the control relation');
+  await shared.screenshot({path:`/tmp/prota-shared-anchor-${width}.png`});
+ }
+ assert.deepEqual(await fs.readFile(path.join(fixture.content,path.dirname(fixture.entry),'canvas-data.js')),original,'share compatibility does not rewrite saved anchors');
  const response=await context.request.get(origin+runtime);assert.equal(response.status(),200);assert.match(response.headers()['cache-control'],/private.*no-store/);
  const download=await context.request.get(origin+'/shares/a-v1-static.zip');assert.equal(download.status(),200);assert.deepEqual(await download.body(),await fs.readFile(path.join(root,'shares/a-v1-static.zip')));
  // Expiry blocks HTML, runtime, business frames and ZIP under the same protocol.
@@ -115,10 +155,14 @@ print(json.dumps({'content':str(content),'entry':payload['canvasEntryPath'],'has
  await offline.goto(pathToFileURL(fixture.offline).href);await wait(offline);
  await offline.locator('#scene-nav').click();assert.equal(await offline.locator('#scene-nav').textContent(),'Contents scene');
  await offline.frameLocator('.node[data-id=home] iframe').locator('button').waitFor();
+ await offline.waitForFunction(()=>protaCanvas.connections.getRoutes().find(r=>r.id==='anchored')?.points.length>0);
+ assert.equal(await offline.locator('.connection-line').count(),1,'file:// keeps the relation visible when iframe origins are opaque');
+ assert.equal(await offline.locator('[data-edge-id=anchored]').getAttribute('data-anchor-fallback'),'board');
  await offline.locator('.node[data-id=home] .node-content').dblclick({position:{x:20,y:20}});await offline.frameLocator('.node[data-id=home] iframe').getByRole('button',{name:'Business action'}).click();assert.equal(await offline.frameLocator('.node[data-id=home] iframe').locator('button').textContent(),'Clicked');
  const diagram=await offline.evaluate(async()=>{const holder=document.createElement('div');holder.append(CanvasMarkdown.render('```mermaid\nflowchart LR\nA-->B\n```'));document.body.append(holder);await CanvasMarkdown.mount(holder);return holder.querySelector('.canvas-mermaid').dataset.state;});assert.equal(diagram,'ready');
  assert.deepEqual(requests,[],'offline editor makes no HTTP requests');assert.deepEqual(errors,[]);
  console.log('PASS shared A/B hot update without version bump; legacy compatibility/migration; lightweight creation; GET/HEAD allowlist; iframe isolation; real prepare+private gateway after product shutdown; pinned hash; password, expiry and ZIP; extracted file:// offline including Mermaid');
 } finally {
+ releaseStartup?.();
  await browser?.close();if(bridge){bridge.kill('SIGTERM');}if(gateway)await new Promise(r=>gateway.close(r));await fs.rm(temp,{recursive:true,force:true});
 }

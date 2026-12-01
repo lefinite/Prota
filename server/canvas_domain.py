@@ -156,6 +156,8 @@ def validate_document(state):
                         or any(not isinstance(p, dict) or not number(p.get('x'), -1e7, 1e7) or not number(p.get('y'), -1e7, 1e7) for p in route)
                         or any(p['x'] != q['x'] and p['y'] != q['y'] for p, q in zip(route, route[1:]))):
                     raise ValueError('连线折点无效')
+            if 'strokeWidth' in edge and not number(edge['strokeWidth'], 0.5, 10):
+                raise ValueError('连线宽度无效')
             if 'fontSize' in edge and not number(edge['fontSize'], 8, 64):
                 raise ValueError('连线字号无效')
             ids.add(edge['id'])

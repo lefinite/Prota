@@ -57,7 +57,7 @@ def inventory(root, host='localhost:8080'):
     return sorted(records.values(), key=lambda item: item.get('updatedAt', ''), reverse=True)
 
 
-def manage(root, params, host='localhost:8080'):
+def manage(root, params, host='localhost:8080', *, expired=False):
     root = Path(root)
     with _lock, _publish_lock:
         records = {item['id']: item for item in inventory(root, host)}
@@ -110,7 +110,8 @@ def manage(root, params, host='localhost:8080'):
                     except (ValueError, OSError):
                         pass
                     file.unlink()
-                records[key].update(status='revoked', revokedAt=datetime.now(timezone.utc).isoformat())
+                records[key].update(status='expired' if expired else 'revoked',
+                                    **{'cleanedAt' if expired else 'revokedAt': datetime.now(timezone.utc).isoformat()})
             remaining = read_json(root / 'data/published-static/.share-access.json')
             pending = read_json(root / 'data/share-access.json')
             for key in active:

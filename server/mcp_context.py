@@ -33,7 +33,9 @@ def safe_file(root, relative):
 
 
 def references(text):
-    patterns = [r'''(?:src|href|poster)\s*=\s*["']([^"']+)["']''',
+    # A location.href assignment is navigation. Keep href and other asset
+    # references in HTML attributes and dynamically generated markup.
+    patterns = [r'''(?:src|(?<!\blocation\.)href|poster)\s*=\s*["']([^"']+)["']''',
                 r'''url\(\s*["']?([^\s)'"<>]+)''',
                 r'''(?:from\s*|import\s*\(?|fetch\s*\()\s*["']([^"']+)["']''',
                 r'''@import\s*["']([^"']+)["']''',
@@ -126,8 +128,9 @@ def build_context(root, static, filename, payload, application_root=None):
         page_id, version = selected.get('pageId') or selected.get('id'), selected['version']
         if not re.fullmatch(r'[A-Za-z0-9_-]+', str(page_id)) or not re.fullmatch(r'v\d+', version):
             raise ValueError('MCP 页面版本无效。')
-        prefix = str(Path(selected['canvasEntryPath']).parent).replace('\\', '/') + '/' if selected.get('canvasEntryPath') else f'src/pages/{project}/{page_id}/{version}/'
-        page_prefix = str(Path(selected['canvasEntryPath']).parents[1]).replace('\\', '/') + '/' if selected.get('canvasEntryPath') else f'src/pages/{project}/{page_id}/'
+        workspace_page = f'src/pages/{project}/{page_id}'
+        prefix = Path(selected['canvasEntryPath']).parent.as_posix() + '/' if selected.get('canvasEntryPath') else f'{workspace_page}/{version}/'
+        page_prefix = Path(selected['canvasEntryPath']).parents[1].as_posix() + '/' if selected.get('canvasEntryPath') else workspace_page + '/'
         runtime_prefix = '__prota_runtime/' + selected['canvasRuntimeHash'] + '/' if re.fullmatch(r'[a-f0-9]{64}', str(selected.get('canvasRuntimeHash', ''))) else None
         base = safe_file(static, prefix)
         if not (base / 'index.html').is_file():
@@ -231,7 +234,9 @@ def build_context(root, static, filename, payload, application_root=None):
                 board['resourceIds'] = []
                 if node.get('boardRevisionId'):
                     from server.board_revisions import verified_package
-                    manifest, files = verified_package(root / page_prefix, node['boardId'], node['boardRevisionId'])
+                    # The frozen canvas contains the selected revision IDs. Their
+                    # immutable packages live in the workspace's board history.
+                    manifest, files = verified_package(safe_file(root, workspace_page), node['boardId'], node['boardRevisionId'])
                     for name, data in files.items():
                         rid = private_data(page, f"revisions/{node['boardId']}/{node['boardRevisionId']}/{name}", data)
                         board['resourceIds'].append(rid)

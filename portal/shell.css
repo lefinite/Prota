@@ -490,6 +490,7 @@ body.is-share-mode--folder .page-selector-panel { display: none; }
 /* Sidebar Styling */
 .sidebar {
     position: relative;
+    container-type: inline-size;
     width: var(--sidebar-width);
     flex: 0 0 var(--sidebar-width);
     background-color: var(--bg-sidebar);
@@ -3984,6 +3985,25 @@ body.is-share-mode--multi-page .page-selector-trigger:hover .page-selector-arrow
     margin-left: 6px;
     opacity: 1;
     transform: translate3d(0, 4px, 0) scale(1);
+}
+
+/* Keep the mascot whole when the sidebar or workbench becomes narrow. */
+@container (max-width: 211px) {
+    .sidebar:not(.is-agent-open) .agent-entry-btn__pet-stage {
+        display: none;
+    }
+}
+
+@container (max-width: 345px) {
+    .sidebar.is-agent-open .agent-entry-btn__pet-stage {
+        display: none;
+    }
+}
+
+@container (min-width: 346px) {
+    .sidebar.is-agent-open .agent-entry-btn:has(.agent-entry-btn__pet-stage.is-visible) {
+        min-width: 172px;
+    }
 }
 
 .agent-entry-btn__pet {
