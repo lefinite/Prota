@@ -6,7 +6,8 @@ if [ -f "$PRODUCT_DIR/.env" ]; then set -a; source "$PRODUCT_DIR/.env"; set +a; 
 CONFIG_DIR="${READIFY_CONFIG_DIR:-$HOME/.config/prota}"
 RUNTIME_DIR="$CONFIG_DIR/runtime"
 mkdir -p "$RUNTIME_DIR"
-export PATH="$RUNTIME_DIR/node/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+BUNDLED_RUNTIME_DIR="$(cd "$PRODUCT_DIR/.." && pwd)/runtime"
+export PATH="$BUNDLED_RUNTIME_DIR/node/bin:$RUNTIME_DIR/node/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 # Finder may not inherit shell proxy configuration. Prefer macOS system proxies.
 PROXY_STATE="$(/usr/sbin/scutil --proxy)"
 for scheme in HTTP HTTPS; do

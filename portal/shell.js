@@ -1173,7 +1173,7 @@ class DemoShell {
                 order: Number(page.order) || 0
             }))
         };
-        const response = await fetch('http://localhost:8080/api/page-structure', {
+        const response = await fetch('/api/page-structure', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
@@ -3883,7 +3883,7 @@ class DemoShell {
             }
             const normalizedShareType = ['public', 'static'].includes(shareType) ? shareType : 'local';
             if (shareType !== 'static') progress.update('正在生成分享文件');
-            const response = await fetch('http://localhost:8080/api/share-page', {
+            const response = await fetch('/api/share-page', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -4008,7 +4008,7 @@ class DemoShell {
                 progress.update('分享信息已复制 · 发布完成后生效');
             }
             if (shareType !== 'static') progress.update('正在生成分享文件');
-            const response = await fetch('http://localhost:8080/api/share-folder', {
+            const response = await fetch('/api/share-folder', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -4153,7 +4153,7 @@ class DemoShell {
         const pageId = this.activePageId;
 
         try {
-            const response = await fetch('http://localhost:8080/api/iterate', {
+            const response = await fetch('/api/iterate', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId: this.activeProjectId, pageId, newVersion: nextVersion, sourceVersion }),
@@ -4202,7 +4202,7 @@ class DemoShell {
         if (!confirmed) return;
 
         try {
-            const response = await fetch('http://localhost:8080/api/delete', {
+            const response = await fetch('/api/delete', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId: this.activeProjectId, pageId, version })
@@ -4596,7 +4596,7 @@ class DemoShell {
         const trimmed = (newName || '').trim();
         if (!trimmed || trimmed === project.name) return;
         try {
-            const response = await fetch('http://localhost:8080/api/rename-project', {
+            const response = await fetch('/api/rename-project', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId, newName: trimmed })
@@ -5575,7 +5575,7 @@ class DemoShell {
         this._quickCanvasCreating = true;
         if (button) button.disabled = true;
         try {
-            const response = await fetch('http://localhost:8080/api/create-page', {
+            const response = await fetch('/api/create-page', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId, template: 'infinite-canvas' })
@@ -6640,7 +6640,7 @@ class DemoShell {
         const projectId = trimmedName.toLowerCase().replace(/[^a-z0-9_\-]/g, '') || `proj-${Date.now()}`;
 
         try {
-            const response = await fetch('http://localhost:8080/api/create-project', {
+            const response = await fetch('/api/create-project', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId, projectName: trimmedName })
@@ -6669,7 +6669,7 @@ class DemoShell {
         });
         if (!confirmed) return;
         try {
-            const response = await fetch('http://localhost:8080/api/delete-project', {
+            const response = await fetch('/api/delete-project', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId, deletedAt: new Date().toISOString() })
@@ -6689,7 +6689,7 @@ class DemoShell {
 
     async restoreProject(projectId) {
         try {
-            const response = await fetch('http://localhost:8080/api/restore-project', {
+            const response = await fetch('/api/restore-project', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId })
@@ -6716,7 +6716,7 @@ class DemoShell {
         });
         if (!confirmed) return;
         try {
-            const response = await fetch('http://localhost:8080/api/force-delete-project', {
+            const response = await fetch('/api/force-delete-project', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId })
@@ -6742,7 +6742,7 @@ class DemoShell {
         const trimmed = (newName || '').trim();
         if (!trimmed || trimmed === (proj.name || proj.id)) return;
         try {
-            const response = await fetch('http://localhost:8080/api/rename-project', {
+            const response = await fetch('/api/rename-project', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId, newName: trimmed })
@@ -6772,7 +6772,7 @@ class DemoShell {
             return;
         }
         try {
-            const response = await fetch('http://localhost:8080/api/rename-project-id', {
+            const response = await fetch('/api/rename-project-id', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId, newProjectId: trimmed })
@@ -7212,7 +7212,7 @@ class DemoShell {
         });
         if (!confirmed) return;
         try {
-            const response = await fetch('http://localhost:8080/api/delete-page', {
+            const response = await fetch('/api/delete-page', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId: this.activeProjectId, pageId, deletedAt: new Date().toISOString() })
@@ -7237,7 +7237,7 @@ class DemoShell {
         const page = this.getPageRecord(pageId);
         if (!page || !page.deleted) return;
         try {
-            const response = await fetch('http://localhost:8080/api/restore-page', {
+            const response = await fetch('/api/restore-page', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId: this.activeProjectId, pageId })
@@ -7264,7 +7264,7 @@ class DemoShell {
         });
         if (!confirmed) return;
         try {
-            const response = await fetch('http://localhost:8080/api/force-delete-page', {
+            const response = await fetch('/api/force-delete-page', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId: this.activeProjectId, pageId })
@@ -7316,7 +7316,7 @@ class DemoShell {
         const trimmed = (newName || '').trim();
         if (!trimmed || trimmed === (page.name || page.id)) return;
         try {
-            const response = await fetch('http://localhost:8080/api/rename-page', {
+            const response = await fetch('/api/rename-page', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId: this.activeProjectId, pageId, newName: trimmed })
@@ -9341,7 +9341,7 @@ class DemoShell {
 
     async saveAnnotations(successMessage = '注解已保存') {
         try {
-            const resp = await fetch('http://localhost:8080/api/annotations', {
+            const resp = await fetch('/api/annotations', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -9552,7 +9552,7 @@ class DemoShell {
             let response = null;
             let callSuccess = false;
             try {
-                response = await fetch('http://localhost:8080/api/capture-screenshot', {
+                response = await fetch('/api/capture-screenshot', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
@@ -9594,7 +9594,7 @@ class DemoShell {
                         preferCurrentTab: true
                     });
                     const dataUrl = await this.capturePrototypeScreenshotDataUrl(stream);
-                    const saveResponse = await fetch('http://localhost:8080/api/prd-asset', {
+                    const saveResponse = await fetch('/api/prd-asset', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({

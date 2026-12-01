@@ -33,6 +33,20 @@ const ROOT_DIR = path.resolve(__dirname, '..');
 const PRODUCT_AGENT_BUILD = agentBuild(ROOT_DIR);
 const PORT = Number.parseInt(process.env.READIFY_AGENT_PORT || '8081', 10);
 const HOST = process.env.READIFY_AGENT_HOST || '127.0.0.1';
+const PORTAL_ORIGIN = (() => {
+    const fallback = `http://localhost:${process.env.READIFY_PORT || '8080'}`;
+    const raw = (process.env.READIFY_PORTAL_URL || '').trim();
+    if (!raw) return fallback;
+    try { return new URL(raw).origin; } catch { return fallback; }
+})();
+const TRUSTED_LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
+try {
+    const raw = (process.env.READIFY_PORTAL_URL || '').trim();
+    if (raw) {
+        const hostname = new URL(raw).hostname.toLowerCase();
+        if (hostname) TRUSTED_LOCAL_HOSTS.add(hostname);
+    }
+} catch {}
 const PROVIDER_PRESETS_PATH = path.join(ROOT_DIR, 'data', 'agent-provider-presets.json');
 const AGENT_SDK_EXTENSION_PATH = path.join(ROOT_DIR, 'data', 'agent-sdk-extension.mjs');
 const PROJECT_SKILLS_DIR = path.join(ROOT_DIR, '.claude', 'skills');
@@ -3869,7 +3883,7 @@ async function inspectPrdArtifact(session) {
         return {
             ok: true,
             path: path.posix.join(session.context.relativePageDir, 'product-doc.md'),
-            outputUrl: `http://localhost:8080/${path.posix.join(session.context.relativePageDir, 'product-doc.md')}`,
+            outputUrl: `${PORTAL_ORIGIN}/${path.posix.join(session.context.relativePageDir, 'product-doc.md')}`,
             annotationCount: Array.isArray(annotations) ? annotations.length : 0,
             moduleCount,
             summary: `处理了 ${Array.isArray(annotations) ? annotations.length : 0} 条注解，整理出 ${moduleCount} 个功能模块`
@@ -3902,7 +3916,7 @@ async function inspectAiReadyPrdArtifact(session) {
         return {
             ok: true,
             path: path.posix.join(session.context.relativePageDir, 'ai-ready-prd.md'),
-            outputUrl: `http://localhost:8080/${path.posix.join(session.context.relativePageDir, 'ai-ready-prd.md')}`,
+            outputUrl: `${PORTAL_ORIGIN}/${path.posix.join(session.context.relativePageDir, 'ai-ready-prd.md')}`,
             annotationCount: Array.isArray(annotations) ? annotations.length : 0,
             moduleCount,
             summary: `生成 AI-Ready PRD，处理 ${Array.isArray(annotations) ? annotations.length : 0} 条注解，${hasEvidence ? '已生成标注证据包' : '未检测到标注证据包'}`
@@ -3938,7 +3952,7 @@ async function inspectBusinessPrdArtifact(session) {
         return {
             ok: true,
             path: path.posix.join(relativeDocsDir, 'ai-ready-prd.md'),
-            outputUrl: `http://localhost:8080/${path.posix.join(relativeDocsDir, 'ai-ready-prd.md')}`,
+            outputUrl: `${PORTAL_ORIGIN}/${path.posix.join(relativeDocsDir, 'ai-ready-prd.md')}`,
             annotationCount: Array.isArray(annotations) ? annotations.length : 0,
             moduleCount: useCaseCount,
             summary: `生成业务 AI-Ready PRD，整理 ${useCaseCount} 个需求用例，${hasEvidence ? '已生成截图证据包' : '未检测到截图证据包'}`
@@ -4492,7 +4506,7 @@ async function runDevSimulation(session, descriptor) {
         artifact: {
             ok: true,
             path: path.posix.join(session.context.relativePageDir, 'product-doc.md'),
-            outputUrl: `http://localhost:8080/${path.posix.join(session.context.relativePageDir, 'product-doc.md')}`,
+            outputUrl: `${PORTAL_ORIGIN}/${path.posix.join(session.context.relativePageDir, 'product-doc.md')}`,
             annotationCount: 3,
             moduleCount: 5,
             summary: `开发模拟已根据你的偏好“${answer}”生成一条示例产物事件。`
@@ -6359,7 +6373,7 @@ const server = http.createServer(async (req, res) => {
 
     if (url.pathname.startsWith('/api/agent/') && req.headers.origin) {
         let trusted = false;
-        try { const origin = new URL(req.headers.origin); trusted = ['http:', 'https:'].includes(origin.protocol) && ['127.0.0.1', 'localhost', '[::1]'].includes(origin.hostname); } catch {}
+        try { const origin = new URL(req.headers.origin); trusted = ['http:', 'https:'].includes(origin.protocol) && TRUSTED_LOCAL_HOSTS.has(origin.hostname.toLowerCase()); } catch {}
         if (!trusted) { sendJson(res, 403, { ok: false, message: 'Untrusted Portal origin' }); return; }
     }
     if (req.method === 'OPTIONS') {
@@ -6372,7 +6386,7 @@ const server = http.createServer(async (req, res) => {
         if (url.pathname === '/api/agent/web-search-settings') {
             res.setHeader('Cache-Control', 'no-store');
             if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)
-                || !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) {
+                || !TRUSTED_LOCAL_HOSTS.has(url.hostname.toLowerCase())) {
                 sendJson(res, 403, { message: '只能在本机管理网页搜索。' }); return;
             }
             if (req.method === 'GET') {

@@ -19,6 +19,8 @@
     "drawio:theme-check": "node tools/drawio/audit-theme.mjs",
     "mindmap:bundle": "esbuild portal/modules/mindmap/bundle-entry.js --bundle --format=esm --minify --outfile=portal/modules/mindmap/vendor/mindmap-react.bundle.mjs --log-level=warning",
     "public": "bash scripts/start-public.sh",
+    "dev:build:macos": "swiftc -O scripts/prota-host-macos.swift -o Protadev.app/Contents/MacOS/Prota && codesign --force --deep --sign - Protadev.app",
+    "app:build:macos": "node scripts/build-macos-app.mjs",
     "playwright:install": "npx playwright install chromium",
     "release:prepare": "python3 tools/public-release.py",
     "vercel": "node scripts/vercel-cli.mjs",

@@ -22,6 +22,29 @@ from copy import deepcopy
 PORT = int(os.environ.get('READIFY_PORT', '8080'))
 PUBLIC_DOMAIN = "prota.example.com"
 
+
+def _configured_local_hosts():
+    hosts = {'localhost', '127.0.0.1', '::1'}
+    portal_url = os.environ.get('READIFY_PORTAL_URL', '').strip()
+    if not portal_url:
+        env_path = Path(__file__).resolve().parents[1] / '.env'
+        try:
+            for line in env_path.read_text(encoding='utf-8').splitlines():
+                stripped = line.strip()
+                if stripped.startswith('READIFY_PORTAL_URL='):
+                    portal_url = stripped.split('=', 1)[1].strip().strip('"\'')
+                    break
+        except OSError:
+            pass
+    if portal_url:
+        try:
+            hostname = (urllib.parse.urlsplit(portal_url).hostname or '').strip('[]').lower()
+            if hostname:
+                hosts.add(hostname)
+        except ValueError:
+            pass
+    return hosts
+
 def load_settings():
     root = get_project_root()
     settings_path = os.path.join(root, 'data', 'settings.json')
@@ -2172,7 +2195,7 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
 
     def is_local_request(self):
         host = str(self.headers.get('Host', '')).split(':', 1)[0].strip('[]').lower()
-        return host in {'localhost', '127.0.0.1', '::1'}
+        return host in _configured_local_hosts()
 
     def workspace_reply(self, status, payload):
         self.send_response(status)

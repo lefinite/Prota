@@ -5,16 +5,23 @@
 	<key>CFBundleExecutable</key>
 	<string>Prota</string>
 	<key>CFBundleIdentifier</key>
-	<string>app.prota.launcher</string>
+	<string>app.prota.dev</string>
 	<key>CFBundleName</key>
-	<string>Prota</string>
+	<string>Protadev</string>
+	<key>CFBundleDisplayName</key>
+	<string>Protadev</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
-	<key>LSUIElement</key>
-	<true/>
 	<key>CFBundleIconFile</key>
 	<string>Prota.icns</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 </dict>
 </plist>

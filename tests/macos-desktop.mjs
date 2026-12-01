@@ -41,7 +41,7 @@ const get = async url => (await fetch(url)).json();
 let runningLauncher;
 async function launch(cold = false) {
     const before = nativeApp && fs.existsSync(nativeCache) ? new Set(fs.readdirSync(nativeCache)) : new Set();
-    const cmd = nativeApp ? path.join(product, 'Prota.app/Contents/MacOS/Prota') : '/bin/bash';
+    const cmd = nativeApp ? path.join(product, 'Protadev.app/Contents/MacOS/Prota') : '/bin/bash';
     const args = nativeApp ? [] : [path.join(product, 'scripts/bootstrap-macos.sh'), product, status];
     runningLauncher = spawn(cmd, args,
         { cwd: product, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });

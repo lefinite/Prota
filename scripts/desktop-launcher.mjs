@@ -21,6 +21,15 @@ const bridgePort = Number(process.env.READIFY_PORT || 8080);
 const agentPort = Number(process.env.READIFY_AGENT_PORT || 8081);
 const bridgeBase = 'http://127.0.0.1:' + bridgePort;
 const agentBase = 'http://127.0.0.1:' + agentPort;
+const portalUrl = (() => {
+    const raw = (process.env.READIFY_PORTAL_URL || '').trim();
+    if (!raw) return bridgeBase + '/portal/index.html';
+    try {
+        const parsed = new URL(raw);
+        if (['http:', 'https:'].includes(parsed.protocol)) return parsed.href;
+    } catch {}
+    return bridgeBase + '/portal/index.html';
+})();
 let visible = false;
 let currentStep = 1;
 try { visible = Boolean(JSON.parse(fs.readFileSync(statusFile)).show); } catch {}
@@ -38,11 +47,12 @@ export function dependenciesReady(directory, installedFingerprint) {
         return !installedFingerprint || installedFingerprint === fingerprint(directory);
     } catch { return false; }
 }
-function status(step, title, detail, show = false, state = 'preparing') {
+function status(step, title, detail, show = false, state = 'preparing', extra = null) {
     currentStep = step;
     visible ||= show;
     if (statusFile) {
-        fs.writeFileSync(statusFile + '.next', JSON.stringify({ step, title, detail, show: visible, state }));
+        const payload = { step, title, detail, show: visible, state, ...(extra || {}) };
+        fs.writeFileSync(statusFile + '.next', JSON.stringify(payload));
         fs.renameSync(statusFile + '.next', statusFile);
     }
 }
@@ -67,7 +77,7 @@ export function selectPythonAsset(release, arch, platform = process.platform) {
 export function npmEntry(node, platform = process.platform) {
     return path.resolve(path.dirname(node), platform === 'win32' ? 'node_modules/npm/bin/npm-cli.js' : '../lib/node_modules/npm/bin/npm-cli.js');
 }
-export async function pythonRuntime(candidates = windows ? [path.join(runtime, 'python/python.exe')] : [path.join(runtime, 'python/bin/python3'), '/opt/homebrew/bin/python3', '/usr/local/bin/python3']) {
+export async function pythonRuntime(candidates = windows ? [path.join(runtime, 'python/python.exe')] : [path.resolve(root, '../runtime/python/bin/python3'), path.join(runtime, 'python/bin/python3'), '/opt/homebrew/bin/python3', '/usr/local/bin/python3']) {
     fs.mkdirSync(runtime, { recursive: true });
     for (const binary of candidates) {
         if (!fs.existsSync(binary)) continue;
@@ -188,7 +198,9 @@ async function main() {
         const bridgeBuild = bridgeBuildHash(root);
         const expectedAgentBuild = agentBuild(root);
         const environment = { ...process.env, READIFY_AGENT_HOST: '127.0.0.1' };
-        fs.mkdirSync(path.join(root, 'logs'), { recursive: true });
+        const isBundledReadOnly = root.includes('.app' + path.sep + 'Contents' + path.sep + 'Resources' + path.sep + 'app');
+        const logsDir = process.env.PROTA_LOG_DIR || (isBundledReadOnly ? path.join(config, 'logs') : path.join(root, 'logs'));
+        fs.mkdirSync(logsDir, { recursive: true });
         // Initialize once before Python and Node can both create a new workspace.
         execute(python, ['-c', 'from server.workspace import workspace_root; workspace_root()'], { cwd: root, env: environment });
         if (process.env.PROTA_HOST_MANAGED === '1') {
@@ -207,18 +219,18 @@ async function main() {
                 agentPort,
                 bridgeBuild,
                 agentBuild: expectedAgentBuild,
-                portalUrl: bridgeBase + '/portal/index.html',
+                portalUrl,
                 bridgeHealthUrl: bridgeBase + '/api/product/health',
                 agentHealthUrl: agentBase + '/api/agent/health',
                 bridge: {
                     command: python,
                     args: [path.join(root, 'server/bridge.py')],
-                    logFile: path.join(root, 'logs/bridge.log'),
+                    logFile: path.join(logsDir, 'bridge.log'),
                 },
                 agent: {
                     command: process.execPath,
                     args: ['--env-file-if-exists=.env', path.join(root, 'server/agent-server.mjs')],
-                    logFile: path.join(root, 'logs/agent-server.log'),
+                    logFile: path.join(logsDir, 'agent-server.log'),
                 },
                 env: {
                     PATH: environment.PATH || '',
@@ -226,6 +238,7 @@ async function main() {
                     READIFY_AGENT_HOST: '127.0.0.1',
                     READIFY_PORT: String(bridgePort),
                     READIFY_AGENT_PORT: String(agentPort),
+                    ...(environment.READIFY_PORTAL_URL ? { READIFY_PORTAL_URL: environment.READIFY_PORTAL_URL } : {}),
                     ...(environment.SSL_CERT_FILE ? { SSL_CERT_FILE: environment.SSL_CERT_FILE } : {}),
                     ...(environment.HTTP_PROXY ? { HTTP_PROXY: environment.HTTP_PROXY } : {}),
                     ...(environment.HTTPS_PROXY ? { HTTPS_PROXY: environment.HTTPS_PROXY } : {}),
@@ -243,23 +256,23 @@ async function main() {
         if (health?.installation !== identity || health?.build !== bridgeBuild) {
             if (agent?.activeRuns) throw Error('Prota 正在生成内容，请完成当前任务后再重新启动。');
             await releaseOwnedPort(bridgePort, 'server/bridge.py');
-            child(python, [path.join(root, 'server/bridge.py')], path.join(root, 'logs/bridge.log'), environment);
+            child(python, [path.join(root, 'server/bridge.py')], path.join(logsDir, 'bridge.log'), environment);
         }
         agent = await request(agentBase + '/api/agent/health');
         if (agent?.installation !== identity || agent?.build !== expectedAgentBuild) {
             if (agent?.activeRuns) throw Error('Prota 正在生成内容，请完成当前任务后再重新启动。');
             await releaseOwnedPort(agentPort, 'server/agent-server.mjs');
-            child(process.execPath, ['--env-file-if-exists=.env', path.join(root, 'server/agent-server.mjs')], path.join(root, 'logs/agent-server.log'), environment);
+            child(process.execPath, ['--env-file-if-exists=.env', path.join(root, 'server/agent-server.mjs')], path.join(logsDir, 'agent-server.log'), environment);
         }
         for (let attempt = 0; attempt < 60; attempt++) {
             const bridge = await request(bridgeBase + '/api/product/health');
             const runningAgent = await request(agentBase + '/api/agent/health');
             if (bridge?.installation === identity && runningAgent?.installation === identity && runningAgent?.build === expectedAgentBuild) {
-                if (!process.env.PROTA_NO_OPEN) {
-                    if (windows) execute(powershell, ['-NoProfile', '-NonInteractive', '-Command', 'Start-Process "' + bridgeBase + '/portal/index.html"']);
-                    else execute('/usr/bin/open', [bridgeBase + '/portal/index.html']);
+                if (!process.env.PROTA_NO_OPEN && process.env.PROTA_LAUNCHER_WEB_UI !== '1') {
+                    if (windows) execute(powershell, ['-NoProfile', '-NonInteractive', '-Command', 'Start-Process "' + portalUrl + '"']);
+                    else execute('/usr/bin/open', [portalUrl]);
                 }
-                status(4, '已就绪', '', false, 'ready'); return;
+                status(4, '已就绪', '', false, 'ready', { url: portalUrl }); return;
             }
             await new Promise(resolve => setTimeout(resolve, 500));
         }

@@ -1272,7 +1272,7 @@ export class PRDModule {
                 : `paste`;
             const filename = `${baseName || 'paste'}-${Date.now()}.${ext}`;
 
-            const response = await fetch('http://localhost:8080/api/prd-asset', {
+            const response = await fetch('/api/prd-asset', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -1787,7 +1787,7 @@ export class PRDModule {
         if (!confirmed) return;
 
         try {
-            const response = await fetch('http://localhost:8080/api/prd-doc/delete', {
+            const response = await fetch('/api/prd-doc/delete', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
