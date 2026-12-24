@@ -49,9 +49,30 @@ test('Share shells use absolute product UI asset paths', () => {
     'html = build_share_page_html({"pageName": "Prota UI Smoke", "version": "v1"})',
     'assert \'href="/portal/ui/tokens.css?v=1"\' in html',
     'assert \'href="/portal/ui/components.css?v=1"\' in html',
-    'assert \'href="ui/tokens.css\' not in html'
+    'assert \'href="/portal/agent/themes.css?v=1"\' in html',
+    'assert \'href="/portal/agent/components.css?v=1"\' in html',
+    'assert \'href="ui/tokens.css\' not in html',
+    'assert \'href="agent/themes.css\' not in html'
   ].join('\n');
   execFileSync('python3', ['-c', script], { cwd: root, stdio: 'pipe' });
+});
+
+test('All Agent themes meet WCAG AA normal-text contrast', () => {
+  const agentThemes = JSON.parse(file('design-system/agent-themes.json'));
+  assert.ok(agentThemes.themes.length >= 8, 'expected at least 4 light and 4 dark themes');
+  const checks = [
+    ['text', 'bg'], ['text', 'bgSidebar'], ['text', 'bgElevated'], ['text', 'bgCode'],
+    ['textStrong', 'bg'], ['textStrong', 'bgElevated'],
+    ['textMuted', 'bg'], ['textMuted', 'bgSidebar'], ['textMuted', 'bgElevated'],
+    ['accentFg', 'accent'],
+    ['success', 'bg'], ['warning', 'bg'], ['danger', 'bg'], ['info', 'bg']
+  ];
+  for (const theme of agentThemes.themes) {
+    for (const [fg, bg] of checks) {
+      const ratio = contrast(theme.palette[fg], theme.palette[bg]);
+      assert.ok(ratio >= 4.5, `${theme.id}: ${fg} (${theme.palette[fg]}) on ${bg} (${theme.palette[bg]}) contrast ${ratio.toFixed(2)}:1 < 4.5:1`);
+    }
+  }
 });
 
 test('Agent governance points to the live contract and excludes business demos', () => {

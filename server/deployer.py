@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import socket
 import tempfile
+import time
 import threading
 import urllib.parse
 import urllib.request
@@ -126,6 +127,60 @@ def read_vercel_auth():
     return token, team
 
 
+def _node_is_usable(candidate):
+    if not candidate:
+        return False
+    # Allow unit tests to pass mocked/synthetic paths without spawning a probe.
+    if not os.path.isfile(candidate):
+        return True
+    try:
+        probe = subprocess.run([candidate, '--version'], capture_output=True, text=True, timeout=5,
+                               creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+        return probe.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def resolve_node_executable():
+    primary = shutil.which('node')
+    if primary and _node_is_usable(primary):
+        return primary
+    exe = 'node.exe' if os.name == 'nt' else 'node'
+    candidates = []
+    for entry in os.environ.get('PATH', '').split(os.pathsep):
+        if entry:
+            candidates.append(os.path.join(entry, exe))
+    if os.name != 'nt':
+        candidates.extend([
+            str(workspace.APP_ROOT / 'runtime/node/bin/node'),
+            str(workspace.CONFIG_DIR / 'runtime/node/bin/node'),
+            '/opt/homebrew/bin/node',
+            '/usr/local/bin/node',
+        ])
+    seen = {primary} if primary else set()
+    for candidate in candidates:
+        if not candidate or candidate in seen:
+            continue
+        seen.add(candidate)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK) and _node_is_usable(candidate):
+            if primary:
+                logger.warning('检测到失效的 Node 运行时 %s，已自动切换至 %s', primary, candidate)
+            return candidate
+    return None
+
+
+def with_node_on_path(env, node):
+    updated = dict(env)
+    if not node:
+        return updated
+    node_dir = os.path.dirname(node)
+    if not node_dir:
+        return updated
+    parts = [p for p in updated.get('PATH', '').split(os.pathsep) if p and p != node_dir]
+    updated['PATH'] = os.pathsep.join([node_dir, *parts])
+    return updated
+
+
 def deployment_environment():
     env = dict(os.environ)
     # Match the system network configuration used by the authenticated API.
@@ -162,9 +217,15 @@ def vercel_api(endpoint, token, team=None, method='GET', data=None, timeout=30):
         with opener.open(request, timeout=timeout) as response:
             return json.load(response)
     except urllib.error.HTTPError as exc:
-        if exc.code == 401:
-            raise ValueError('Vercel 登录已失效，请在「设置 → 分享配置」中重新连接。') from None
-        if exc.code == 403:
+        if exc.code in {401, 403}:
+            try:
+                body = exc.read().decode('utf-8', 'replace').replace(' ', '')
+            except Exception:
+                body = ''
+            # Vercel returns 403 invalidToken for expired OAuth access tokens,
+            # which must trigger the same CLI refresh path as 401.
+            if exc.code == 401 or '"invalidToken":true' in body:
+                raise ValueError('Vercel 登录已失效，请在「设置 → 分享配置」中重新连接。') from None
             raise ValueError('当前 Vercel 账号没有访问权限，请检查账号、团队及项目权限。') from None
         raise ValueError(f'Vercel 请求失败（HTTP {exc.code}），请检查项目配置。') from None
 
@@ -207,7 +268,60 @@ def opt_in_large_functions():
         logger.warning('未能开启 Vercel 大函数支持，整体分享内容超过 250mb 时部署将失败：%s', error)
 
 
+def run_upload(command, env, report):
+    # Follow the CLI's stderr without exposing project URLs or secrets to the UI.
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / 'upload.log'
+        stop = threading.Event()
+
+        def follow():
+            with path.open('r', errors='replace') as log:
+                while not stop.wait(0.4):
+                    for line in log:
+                        if 'Uploading [' in line:
+                            bar = re.search(r'Uploading \[([=]+)(-*)\]', line)
+                            if bar:
+                                report(60 + 25 * len(bar[1]) // (len(bar[1]) + len(bar[2])), '正在上传')
+                        elif 'Building' in line or 'Queued' in line:
+                            report(88, '云端构建中')
+                        elif 'Aliased:' in line:
+                            report(92, '确认分享地址')
+
+        with path.open('wb') as output:
+            watcher = threading.Thread(target=follow, daemon=True)
+            watcher.start()
+            try:
+                result = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=output,
+                                        text=True, errors='replace', timeout=300,
+                                        creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+            finally:
+                stop.set()
+                watcher.join()
+        if getattr(result, 'stderr', None) is None:
+            result.stderr = path.read_text(errors='replace')
+        return result
+
+
+def upload_release(command, env, report):
+    """Retry only transport failures before Vercel acknowledges a deployment."""
+    for attempt in range(3):
+        report(60, '正在发布' if not attempt else f'正在重传（{attempt}/2）')
+        try:
+            result = run_upload(command, env, report)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError('发布超时，暂时无法确认结果。请检查分享链接后再重试。') from None
+        log = result.stderr or ''
+        if (not result.returncode or attempt == 2 or getattr(result, 'stdout', '') or
+                re.search(r'Inspect:|Production:|Building|Queued|401|403|429|unauthorized|forbidden|invalid token|size limit', log, re.I) or
+                not re.search(r'fetch failed|operation was aborted|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up', log, re.I)):
+            return result
+        report(60, '网络中断，准备重传')
+        time.sleep(2 ** attempt)
+
+
 class VercelDeployer:
+    report = staticmethod(lambda percent, stage: None)
+
     def __init__(self, project_root, application_root=None):
         self.root = Path(project_root).resolve()
         self.app = Path(application_root or workspace.APP_ROOT).resolve()
@@ -506,10 +620,16 @@ class VercelDeployer:
         workspace.atomic_json(function / 'access.json', {'shares': grants})
         policies = {file.name: policies[file.name] for file in (static / 'shares').glob('*-static.html')}
         if any(grant.get('mcpTokenHash') for grant in grants):
-            node = shutil.which('node')
+            node = resolve_node_executable()
             result = subprocess.run([node or 'node', str(self.app / 'scripts/build-share-mcp.mjs'), str(function / 'share_mcp.bundle.mjs')],
-                                    capture_output=True, text=True, timeout=60)
+                                    env=with_node_on_path(os.environ, node), capture_output=True, text=True, timeout=60,
+                                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
             if result.returncode:
+                detail = (result.stderr or result.stdout or '').strip()
+                if detail:
+                    logger.error('MCP 运行时构建失败（exit %s）: %s', result.returncode, detail[-1000:])
+                if 'Library not loaded' in detail or 'dyld' in detail:
+                    raise ValueError('本机 Node 运行时已损坏（可能刚升级过 Node），请关闭后重新打开 Prota 再重试。')
                 raise ValueError('MCP 运行时构建失败，请运行 npm ci 后重试。')
         workspace.atomic_json(function / '.vc-config.json', {
             'runtime': 'nodejs22.x', 'handler': 'handler.mjs', 'launcherType': 'Nodejs',
@@ -554,29 +674,37 @@ class VercelDeployer:
                     return 'https://' + domain
             with tempfile.TemporaryDirectory(prefix='release-', dir=root) as temporary:
                 directory = Path(temporary)
+                self.report(25, "整理分享文件")
                 static = self.prepare(directory, share_files, revoke_files=revoke_files)
+                self.report(40, "打包访问服务")
                 static = self.prepare_gateway(directory, static, share_files)
                 workspace.atomic_json(directory / '.vercel/project.json', {k: config[k] for k in ['projectId', 'orgId']})
-                node = shutil.which('node')
+                node = resolve_node_executable()
                 if not node:
                     raise ValueError('运行环境尚未准备好，请关闭后重新双击 Prota，等待自动准备完成。')
                 command = [node, str(self.app / 'scripts/vercel-cli.mjs')]
-                env = {**deployment_environment(), 'NO_COLOR': '1', 'VERCEL_ORG_ID': config['orgId'], 'VERCEL_PROJECT_ID': config['projectId'], 'VERCEL_SUPPORT_LARGE_FUNCTIONS': '1'}
+                env = with_node_on_path({**deployment_environment(), 'NO_COLOR': '1', 'VERCEL_ORG_ID': config['orgId'], 'VERCEL_PROJECT_ID': config['projectId'], 'VERCEL_SUPPORT_LARGE_FUNCTIONS': '1'}, node)
+                self.report(50, "检查发布环境")
                 dependency = subprocess.run([*command, '--prota-check'], env=env,
                                             capture_output=True, text=True, timeout=15,
                                             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
                 if dependency.returncode:
                     raise ValueError('分享工具尚未准备好，请关闭后重新双击 Prota，等待自动准备完成。')
                 opt_in_large_functions()
-                result = subprocess.run([*command, 'deploy', '--prebuilt', '--prod', '--yes', '--cwd', str(directory)],
-                                        env=env, capture_output=True, text=True, timeout=300,
-                                        creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+                result = upload_release([*command, 'deploy', '--prebuilt', '--prod', '--yes', '--cwd', str(directory)], env, self.report)
                 if result.returncode:
                     # CLI output may contain private project details: keep it local.
                     workspace.atomic_json(root / 'last-error.json', {'message': result.stderr[-8000:]})
                     if 'exceeds the maximum uncompressed size limit' in result.stderr:
                         raise RuntimeError('分享内容超过 Vercel 函数体积限制：大函数支持未开启成功，请在 Vercel 项目的环境变量设置中添加 VERCEL_SUPPORT_LARGE_FUNCTIONS=1 后重试。')
+                    if re.search(r'401|invalid token|not logged in', result.stderr, re.I):
+                        raise RuntimeError('Vercel 登录失效，请在设置中的分享配置重新连接。')
+                    if re.search(r'429|rate limit', result.stderr, re.I):
+                        raise RuntimeError('Vercel 请求过于频繁，请稍后重试。')
+                    if re.search(r'fetch failed|operation was aborted|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up', result.stderr, re.I):
+                        raise RuntimeError('连接 Vercel 时网络中断，请检查网络或代理后重试。')
                     raise RuntimeError('Vercel 部署失败，请检查本机登录和项目权限；本地数据未改变。诊断见本机配置目录 vercel-publish/last-error.json。')
+                self.report(95, "保存发布记录")
                 saved = self.root / 'data/published-static-next'
                 if saved.exists():
                     shutil.rmtree(saved)
@@ -601,7 +729,7 @@ class VercelDeployer:
                     token_hash = policy.get('mcpTokenHash')
                     if token_hash:
                         shutil.rmtree(self.root / 'data/share-mcp-drafts' / token_hash, ignore_errors=True)
-                url = result.stdout.strip().splitlines()[-1]
+                url = (result.stdout.strip() or 'https://' + domain).splitlines()[-1]
                 workspace.atomic_json(root / 'last-deployment.json', {'url': url, 'staticDomain': domain, 'shares': len(share_files)})
                 try:
                     from server.deployment_retention import schedule_cleanup

@@ -28,6 +28,7 @@ struct ServiceSpec: Decodable {
     let command: String
     let args: [String]
     let logFile: String
+    let reuse: Bool?
 }
 
 struct LaunchPlan: Decodable {
@@ -848,8 +849,9 @@ final class ProtaHostDelegate: NSObject, NSApplicationDelegate {
     private func makeMenuBarTemplateIcon() -> NSImage {
         let size = NSSize(width: 18, height: 18)
         let image = NSImage(size: size, flipped: false) { rect in
-            // Exact geometry from portal/favicon.svg (without sparkle), centered in 18x18
-            let scale = min(rect.width, rect.height) / 60.0
+            // Exact geometry from portal/favicon.svg (without sparkle), optically sized to ~13pt height inside 18x18
+            let targetHeight: CGFloat = 13.0
+            let scale = targetHeight / 52.0
             let dx = rect.minX + (rect.width - 66.0 * scale) / 2.0
             let dy = rect.minY + (rect.height - 64.0 * scale) / 2.0
 
@@ -1127,7 +1129,7 @@ final class ProtaHostDelegate: NSObject, NSApplicationDelegate {
             self.setMenuStatus("Prota · 正在重启…", ready: false)
             self.stopManagedServices()
             DispatchQueue.main.async {
-                self.startBootstrapAndServices(openBrowserAfter: false)
+                self.startBootstrapAndServices(openBrowserAfter: false, restart: true)
             }
         }
     }
@@ -1179,7 +1181,7 @@ final class ProtaHostDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func startBootstrapAndServices(openBrowserAfter: Bool) {
+    private func startBootstrapAndServices(openBrowserAfter: Bool, restart: Bool = false) {
         isStarting = true
         servicesReady = false
         let fm = FileManager.default
@@ -1203,6 +1205,7 @@ final class ProtaHostDelegate: NSObject, NSApplicationDelegate {
             if !self.testUi {
                 env["PROTA_HOST_MANAGED"] = "1"
             }
+            if restart { env["PROTA_RESTART_SERVICES"] = "1" }
             worker.environment = env
             if let logHandle {
                 worker.standardOutput = logHandle
@@ -1308,8 +1311,8 @@ final class ProtaHostDelegate: NSObject, NSApplicationDelegate {
             agent.onUnexpectedFailure = onFail
 
             do {
-                try bridge.start()
-                try agent.start()
+                if plan.bridge.reuse != true { try bridge.start() }
+                if plan.agent.reuse != true { try agent.start() }
             } catch {
                 bridge.stop()
                 agent.stop()
@@ -1317,8 +1320,8 @@ final class ProtaHostDelegate: NSObject, NSApplicationDelegate {
                 return
             }
 
-            self.bridgeService = bridge
-            self.agentService = agent
+            self.bridgeService = plan.bridge.reuse == true ? nil : bridge
+            self.agentService = plan.agent.reuse == true ? nil : agent
 
             // 等待健康检查就绪
             var ready = false
@@ -1327,6 +1330,7 @@ final class ProtaHostDelegate: NSObject, NSApplicationDelegate {
                 if let bHealth = self.fetchHealth(plan.bridgeHealthUrl),
                    let aHealth = self.fetchHealth(plan.agentHealthUrl),
                    bHealth.installation == plan.identity,
+                   bHealth.build == plan.bridgeBuild,
                    aHealth.installation == plan.identity,
                    aHealth.build == plan.agentBuild {
                     ready = true

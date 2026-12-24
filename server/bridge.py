@@ -669,8 +669,18 @@ def normalize_page_meta(page, versions, fallback_target_device='mobile'):
     return normalized
 
 
+import threading
+
+_sync_lock = threading.RLock()
+
+
 def sync_projects():
     """Scan filesystem and sync projects.json + portal/shell.js."""
+    with _sync_lock:
+        return _sync_projects_unlocked()
+
+
+def _sync_projects_unlocked():
     root = get_project_root()
     migrate_to_projects()
     discovered = scan_projects_and_pages(root)
@@ -809,6 +819,7 @@ def sync_projects():
     # External workspaces must never modify installed application code.
     if Path(root).resolve() != workspace.APP_ROOT:
         workspace.write_metadata_snapshot(Path(root), data)
+        workspace.sync_workspace_agents_guidance(Path(root))
         return data
 
     # Update portal/shell.js getDefaultData()
@@ -1285,6 +1296,7 @@ def build_share_page_html(share_data):
     # Share pages live under /shares/, so resolve them back to the product
     # installation rather than requesting non-existent /shares/ui/*.css.
     html = html.replace('href="ui/', 'href="/portal/ui/')
+    html = html.replace('href="agent/', 'href="/portal/agent/')
     html = html.replace('href="modules/settings/', 'href="/portal/modules/settings/')
     html = html.replace('href="modules/sharing/', 'href="/portal/modules/sharing/')
 
@@ -4007,6 +4019,44 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
                 except Exception as e:
                     print(f"Failed to remove temporary capture html: {e}")
 
+    def publish_share(self, deployer, path, **options):
+        import threading
+        stream = self.headers.get('Accept') == 'application/x-ndjson'
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/x-ndjson' if stream else 'application/json')
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        stop = threading.Event()
+        lock = threading.Lock()
+
+        def send(data):
+            with lock:
+                try:
+                    self.wfile.write(data)
+                    self.wfile.flush()
+                except OSError:
+                    stop.set()
+
+        def heartbeat():
+            while not stop.wait(8):
+                send(b'\n' if stream else b' ')
+
+        if stream:
+            def report(percent, stage):
+                send((json.dumps(dict(percent=percent, stage=stage)) + '\n').encode())
+            deployer.report = report
+            report(20, '等待发布')
+        worker = threading.Thread(target=heartbeat, daemon=True)
+        worker.start()
+        try:
+            deployer.deploy(path, **options)
+            return ''
+        except Exception as error:
+            return str(error) or '发布未完成，请重试。'
+        finally:
+            stop.set()
+            worker.join(timeout=2)
+
     def resume_frozen_mcp_share(self, root, params, policy):
         """Retry before inspecting mutable workspace records or working files."""
         if not policy or not policy.get('mcpTokenHash'):
@@ -4035,15 +4085,8 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
                 payload.get('mode') != 'folder' and (payload.get('pageId') != params.get('pageId') or payload.get('version') != params.get('version'))):
             raise ValueError('MCP 凭证已绑定其他分享范围。')
         save_policy(root, files[0].name, saved_policy)
-        warning = ''
-        try:
-            VercelDeployer(root).deploy(root / 'shares' / files[0].name)
-        except Exception as error:
-            warning = str(error)
         domain = load_settings().get('staticDomain', '')
-        self.send_response(200)
-        self.send_header('Content-type', 'application/json')
-        self.end_headers()
+        warning = self.publish_share(VercelDeployer(root), root / 'shares' / files[0].name)
         self.wfile.write(json.dumps({'status': 'partial' if warning else 'success', 'shareType': 'static',
                                     'path': 'shares/' + files[0].name,
                                     'url': f'https://{domain}/shares/{files[0].name}',
@@ -4073,6 +4116,7 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
             self.wfile.write(b'Missing pageId or version')
             return
 
+        response_started = False
         try:
             try:
                 from server.share_security import create_policy, save_policy, public_policy
@@ -4185,20 +4229,19 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
                 except ImportError:
                     from deployer import VercelDeployer
                 deployer = VercelDeployer(root)
-                try:
-                    deployer.deploy(share_path, project_id=project_id, page_id=page_id, version=version, extra_files=extra_deploy_files)
-                except Exception as e:
-                    deploy_warning = str(e)
-                    print(f"Static share file generated, but Vercel deploy failed: {deploy_warning}", flush=True)
+                deploy_warning = self.publish_share(deployer, share_path, project_id=project_id,
+                                                    page_id=page_id, version=version, extra_files=extra_deploy_files)
+                response_started = True
                 url = f'https://{static_domain}/shares/{filename}' if static_domain else ''
             elif is_public:
                 url = f'https://{public_domain}/shares/{filename}'
             else:
                 host = self.headers.get('Host') or f'localhost:{PORT}'
                 url = f'http://{host}/shares/{filename}'
-            self.send_response(200)
-            self.send_header('Content-type', 'application/json')
-            self.end_headers()
+            if not response_started:
+                self.send_response(200)
+                self.send_header('Content-type', 'application/json')
+                self.end_headers()
             response = {
                 'status': 'partial' if deploy_warning else 'success',
                 'path': f'shares/{filename}',
@@ -4214,11 +4257,23 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
             }
             self.wfile.write(json.dumps(response, ensure_ascii=False).encode('utf-8'))
         except ValueError as e:
+            if response_started:
+                try:
+                    self.wfile.write(json.dumps({'status': 'partial', 'deployWarning': str(e)}, ensure_ascii=False).encode('utf-8'))
+                except Exception:
+                    pass
+                return
             self.send_response(400)
             self.end_headers()
             self.wfile.write(str(e).encode('utf-8'))
         except Exception as e:
             print(f"Error in handle_share_page: {str(e)}")
+            if response_started:
+                try:
+                    self.wfile.write(json.dumps({'status': 'partial', 'deployWarning': f'Server error: {e}'}, ensure_ascii=False).encode('utf-8'))
+                except Exception:
+                    pass
+                return
             self.send_response(500)
             self.end_headers()
             self.wfile.write(f"Server error: {str(e)}".encode('utf-8'))
@@ -4406,11 +4461,7 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
                     from deployer import VercelDeployer
                 deployer = VercelDeployer(root)
                 page_versions = [(p['id'], p['version']) for p in pages_payload]
-                try:
-                    deployer.deploy(share_path, project_id=project_id, page_versions=page_versions)
-                except Exception as e:
-                    deploy_warning = str(e)
-                    print(f"Static folder share file generated, but Vercel deploy failed: {deploy_warning}", flush=True)
+                deploy_warning = self.publish_share(deployer, share_path, project_id=project_id, page_versions=page_versions)
                 url = f'https://{static_domain}/shares/{filename}' if static_domain else ''
             elif is_public:
                 url = f'https://{public_domain}/shares/{filename}'
@@ -4418,9 +4469,10 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
                 host = self.headers.get('Host') or f'localhost:{PORT}'
                 url = f'http://{host}/shares/{filename}'
 
-            self.send_response(200)
-            self.send_header('Content-type', 'application/json')
-            self.end_headers()
+            if share_type != 'static':
+                self.send_response(200)
+                self.send_header('Content-type', 'application/json')
+                self.end_headers()
             response = {
                 'status': 'partial' if deploy_warning else 'success',
                 'path': f'shares/{filename}',
@@ -4820,8 +4872,10 @@ if __name__ == '__main__':
     else:
         print("  Warning: No projects or pages found.")
 
-    class ReusableTCPServer(socketserver.TCPServer):
+    class ReusableTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         allow_reuse_address = True
+        daemon_threads = True
+        block_on_close = False
 
 
     from server.user_edit_reconcile import start_worker as start_edit_worker

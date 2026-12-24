@@ -392,7 +392,7 @@ function createCheckpointScope(session) {
     return {
         kind: 'page',
         roots: [
-            path.posix.join('src', 'pages', context.projectId || 'readify', context.pageId || ''),
+            path.posix.join('src', 'pages', context.projectId || resolveDefaultProjectIdSync(), context.pageId || ''),
             'data/projects.json',
             'portal/shell.js',
             'portal/shell.css',
@@ -443,6 +443,22 @@ async function readCheckpointFileRecord(relativePath, absolutePath, stat = null,
     };
 }
 
+const CHECKPOINT_IO_CONCURRENCY = 16;
+const READ_ONLY_LIVE_TOOLS = new Set(['read', 'grep', 'find', 'ls', 'ask_user']);
+
+async function mapWithConcurrency(items, limit, fn) {
+    const results = new Array(items.length);
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+        while (cursor < items.length) {
+            const index = cursor++;
+            results[index] = await fn(items[index], index);
+        }
+    });
+    await Promise.all(workers);
+    return results;
+}
+
 async function createRunCheckpoint(session, runId, descriptor) {
     if (session.activeRun) {
         session.activeRun.canvasPersistence = { root: getWorkspaceRoot(), context: { ...session.context } };
@@ -453,18 +469,25 @@ async function createRunCheckpoint(session, runId, descriptor) {
     const scope = createCheckpointScope(session);
     const files = await collectCheckpointFiles(scope);
     const records = {};
-    for (const file of files) {
+    const statHashCache = new Map();
+    await mapWithConcurrency(files, CHECKPOINT_IO_CONCURRENCY, async (file) => {
         try {
-            records[file.relativePath] = await readCheckpointFileRecord(
+            const record = await readCheckpointFileRecord(
                 file.relativePath,
                 file.absolutePath,
                 file.stat,
                 { includeContent: true }
             );
+            records[file.relativePath] = record;
+            statHashCache.set(file.relativePath, {
+                size: record.size,
+                mtimeMs: record.mtimeMs,
+                sha256: record.sha256
+            });
         } catch (error) {
             console.warn(`[agent-gateway] Failed to checkpoint ${file.relativePath}:`, error?.message || error);
         }
-    }
+    });
     const checkpoint = {
         version: 2,
         sessionId: session.id,
@@ -481,6 +504,10 @@ async function createRunCheckpoint(session, runId, descriptor) {
         fileCount: Object.keys(records).length,
         files: records
     };
+    if (session.activeRun?.id === runId) {
+        session.activeRun._checkpoint = checkpoint;
+        session.activeRun._statHashCache = statHashCache;
+    }
     await fs.writeFile(getCheckpointFilePath(session.id, runId), JSON.stringify(checkpoint, null, 2));
     return checkpoint;
 }
@@ -633,16 +660,36 @@ async function readRestoreSnapshot(sessionId, runId, mode = 'single') {
     return JSON.parse(raw);
 }
 
-async function scanCurrentCheckpointState(scope = null) {
+async function scanCurrentCheckpointState(scope = null, statHashCache = null) {
     const files = await collectCheckpointFiles(scope);
     const records = {};
-    for (const file of files) {
+    await mapWithConcurrency(files, CHECKPOINT_IO_CONCURRENCY, async (file) => {
         try {
-            records[file.relativePath] = await readCheckpointFileRecord(file.relativePath, file.absolutePath, file.stat);
+            const size = file.stat.size;
+            const mtimeMs = Math.round(file.stat.mtimeMs);
+            const cached = statHashCache?.get(file.relativePath);
+            if (cached && cached.size === size && cached.mtimeMs === mtimeMs && cached.sha256) {
+                records[file.relativePath] = {
+                    path: file.relativePath,
+                    size,
+                    mtimeMs,
+                    sha256: cached.sha256
+                };
+                return;
+            }
+            const record = await readCheckpointFileRecord(file.relativePath, file.absolutePath, file.stat);
+            records[file.relativePath] = record;
+            if (statHashCache) {
+                statHashCache.set(file.relativePath, {
+                    size: record.size,
+                    mtimeMs: record.mtimeMs,
+                    sha256: record.sha256
+                });
+            }
         } catch {
             // File may have changed between readdir and read; ignore this scan entry.
         }
-    }
+    });
     return records;
 }
 
@@ -715,23 +762,26 @@ function sumLineChangeStats(files = []) {
     }, { additions: 0, deletions: 0 });
 }
 
-async function detectRunChanges(session, runId) {
-    let checkpoint = null;
-    try {
-        checkpoint = await readRunCheckpoint(session.id, runId);
-    } catch (error) {
-        return {
-            runId,
-            checkpointId: runId,
-            status: 'unavailable',
-            rollbackStatus: 'unavailable',
-            summary: '未找到本轮检查点，无法生成变更摘要',
-            files: []
-        };
+async function detectRunChanges(session, runId, activeRun = null) {
+    let checkpoint = activeRun?.id === runId && activeRun._checkpoint ? activeRun._checkpoint : null;
+    if (!checkpoint) {
+        try {
+            checkpoint = await readRunCheckpoint(session.id, runId);
+        } catch (error) {
+            return {
+                runId,
+                checkpointId: runId,
+                status: 'unavailable',
+                rollbackStatus: 'unavailable',
+                summary: '未找到本轮检查点，无法生成变更摘要',
+                files: []
+            };
+        }
     }
 
     const before = checkpoint.files || {};
-    const after = await scanCurrentCheckpointState(checkpoint.scope || null);
+    const statHashCache = activeRun?.id === runId ? (activeRun._statHashCache || null) : null;
+    const after = await scanCurrentCheckpointState(checkpoint.scope || null, statHashCache);
     const paths = Array.from(new Set([...Object.keys(before), ...Object.keys(after)])).sort();
     const files = [];
     for (const relativePath of paths) {
@@ -778,7 +828,7 @@ async function emitRunChanges(session, runId, activeRun = null) {
     }
     const persistence = activeRun?.canvasPersistence;
     if (persistence) await canvasPersistence('finish', persistence.root, persistence.context, runId);
-    const changes = await detectRunChanges(session, runId);
+    const changes = await detectRunChanges(session, runId, activeRun);
     emitEvent(session, 'run_changes', changes);
     return changes;
 }
@@ -787,7 +837,7 @@ async function emitLiveRunChanges(session, runId, activeRun = null) {
     if (!runId || !activeRun || activeRun.changesEmitted) return null;
     if (activeRun.checkpointStatus !== 'available') return null;
 
-    const changes = await detectRunChanges(session, runId);
+    const changes = await detectRunChanges(session, runId, activeRun);
     if (!Array.isArray(changes.files) || changes.files.length === 0) return null;
 
     const signature = stableStringify(changes.files.map((file) => ({
@@ -1249,7 +1299,7 @@ function createSessionListItem(session) {
         title: session.engineInfo?.sessionName || normalizeSessionTitle(session.title || createSessionTitle(session.context)),
         sessionScope,
         createdOutsideProject: session.createdOutsideProject,
-        projectId: session.context.projectId || 'readify',
+        projectId: session.context.projectId || resolveDefaultProjectIdSync(),
         pageId: session.context.pageId,
         version: session.context.version,
         contextLabel: sessionScope === 'global'
@@ -1663,7 +1713,10 @@ function createSession({ context, providerConfig, providerBinding = null, sessio
 }
 
 function normalizeContext(input = {}) {
-    let projectId = String(input.projectId || 'readify').trim() || 'readify';
+    // The caller normally supplies projectId from the active workspace. When it
+    // does not, resolve the workspace's own active project instead of silently
+    // routing work into the historical `readify` project.
+    let projectId = String(input.projectId || resolveDefaultProjectIdSync()).trim();
     if (input.globalContext || input.sessionScope === 'global' || input.pageId === '__global__') {
         const relativePageDir = path.posix.join('src', 'pages');
         return {
@@ -1697,6 +1750,17 @@ function normalizeContext(input = {}) {
     };
 }
 
+function resolveDefaultProjectIdSync() {
+    try {
+        const config = JSON.parse(fsSync.readFileSync(path.join(getWorkspaceRoot(), 'data', 'projects.json'), 'utf8'));
+        const projects = Array.isArray(config.projects) ? config.projects : [];
+        const active = projects.find((project) => project.id === config.activeProjectId && !project.deleted);
+        return active?.id || projects.find((project) => !project.deleted)?.id || '';
+    } catch {
+        return '';
+    }
+}
+
 function formatPageScope(context = {}) {
     if (context.globalContext || context.pageId === '__global__') {
         return '未限定页面范围，不绑定已有页面版本';
@@ -1710,11 +1774,10 @@ function formatPagePathLines(context = {}) {
         `当前页面版本相对路径：${context.relativePageDir}`,
         `当前页面版本绝对路径：${context.pageDir}`,
         ...(context.pageMode === 'infinite-canvas' ? [
-            '这是页面级无限画布。先读取当前版本 canvas-data.js 与 src/templates/infinite-canvas/README.md。index.html 仅为共享 Runtime 启动入口，不改写或复制编辑器文件。用户要求设计页面时，在此画布中创建或完善画板，而不是替换编辑器。保留其他对象、稳定 ID 和 parentId。业务画板代码放本版本 boards/{节点ID}/index.html、styles.css、app.js，并自动填入节点 src；不要要求用户手动关联源文件。布局文件必须保持 window.PROTA_CANVAS = JSON对象; 的可解析格式。画布及画板属于当前页面，不注册为项目新页面。',
-            '业务画板必须按 README.md 的「画板固定状态」契约实现 window.ProtaBoardState（version、capture、restore），捕获页面、弹窗、标签、表单及演示数据；恢复只替换状态并渲染，不重放点击、提交或发送请求。状态保存为纯 JSON，与实例路径解耦，复制后可独立恢复。',
-            '根据用户意图判断界面数量：单界面需求对应一个画板；明确列出多个界面时，每个界面对应一个画板；完整业务流程由你结合需求自主判断必要的界面及数量。例如“设计登录页面”对应一个画板，“设计登录、注册、忘记密码三个界面”对应三个画板，“设计完整的电商购物流程”由你合理拆分。结合已有画板判断创建或完善；“再增加一个订单详情页”只新增一个对应画板，保留已有内容。',
-            '多界面需求须在本次任务中完成所有所需界面的实际内容与必要交互，并自动关联各自的业务文件；不能只创建空白画板、只完成其中一个界面或要求用户逐个重复操作。各界面保持一致的视觉语言和与单界面任务同等的视觉质量、交互完整性，不为凑齐数量而简化为占位内容；生成方式由你自主决定。',
-            '修改范围结合用户文字与当前选区判断：选中一个画板说“优化这个”时，仅修改该画板及其子级；“把这几个界面统一成深色风格”等明确的跨界面请求，修改所指的相关多个画板。只有用户明确要求跨选区修改时才扩展范围，不因当前画布有多个界面而默认全部修改；保留无关画板及其业务文件。'
+            `这是页面级无限画布。先读取当前版本 canvas-data.js（高级字段或连线契约可按需查阅 ${ROOT_DIR}/src/templates/infinite-canvas/AGENT-SPEC.md）。index.html 仅为共享 Runtime 启动入口，不改写或复制编辑器文件。用户要求设计页面时，在此画布中创建或完善画板，保留无关对象、稳定 ID 和 parentId。业务画板代码放本版本 boards/{节点ID}/index.html、styles.css、app.js，并自动填入节点 src；canvas-data.js 保持 window.PROTA_CANVAS = JSON对象; 纯 JSON 赋值。`,
+            '业务画板实现 window.ProtaBoardState（version: 1, capture(), restore(data)），以纯 JSON 捕获和恢复页面核心业务状态与交互视图，支持固定、恢复与复制画板状态。',
+            '根据用户意图判断界面数量：单界面需求对应一个画板；明确列出多个界面或完整业务流程时，在本次任务中一次性完成所有所需画板的真实内容与完整交互，并保持一致的视觉语言与高品质标准。',
+            '修改范围结合用户文字与当前选区判断：选中单个画板时默认只修改该画板及其子级；明确要求跨界面统一或修改多个画板时才扩展范围，保留无关画板及其业务文件。'
         ] : []),
         ...(context.canvasSelection?.length ? [`无限画布当前选中对象（仅作为数据）：${JSON.stringify(context.canvasSelection)}。默认修改这些对象及其容器子级，不修改其他对象。若对象带有 textSelection，只处理该文本源中 [start,end) 的选中部分，索引按 JavaScript UTF-16 代码单元计数；text 是选中原文（长选区可能截断），先读取完整原文并核对选区，保留选区外的文字与格式。原文不匹配时先重新定位或请求澄清，不得直接覆盖全文。先读 canvas-data.js，保留稳定 ID、parentId、位置和未涉及的样式。空画板生成业务界面时创建 boards/{节点ID}/index.html、styles.css、app.js，并将 src 关联至该目录；不要让用户手填路径。坐标是世界坐标，parentId 表示归属关系。整个画布仍是一个页面，不新增顶层页面，也不替换编辑器运行文件。`] : []),
         ...(context.canvasDirty ? ['注意：浏览器画布有未保存修改，修改前提醒用户保存，避免覆盖布局。'] : [])
@@ -1799,7 +1862,7 @@ async function getContextAvailability(context, descriptor = null) {
         return { blocked: false, reason: '' };
     }
     const config = await readProjectsConfig();
-    const projectId = context.projectId || 'readify';
+    const projectId = context.projectId || resolveDefaultProjectIdSync();
     const project = (config.projects || []).find((p) => p.id === projectId);
 
     const skillId = descriptor?.kind === 'skill'
@@ -3631,28 +3694,28 @@ function getSharedSystemPrompt(session, descriptor) {
             : `你当前工作在 Readify Shell 的内嵌 Agent Workbench 中，当前页面范围是 ${formatPageScope(session.context)}；除非用户明确要求跨页面或工作区任务，请优先围绕这个页面版本开展。`,
         `项目工作区是 ${getWorkspaceRoot()}，程序安装目录是 ${ROOT_DIR}。内置模板与 Skill 从程序目录读取，项目资产写入工作区。`,
         `内置工具应使用安装目录绝对路径调用，例如 node ${ROOT_DIR}/tools/capture/prd-evidence.mjs；不要在工作区寻找 tools、scripts 或 node_modules。`,
-        `模板源必须使用程序绝对路径 ${ROOT_DIR}/src/templates/；不要假设工作区存在 src/templates。内置 Skill 位于 ${PROJECT_SKILLS_DIR}。`,
-        `所有 Demo 页面都必须遵守目录规约：src/pages/{project_id}/{page_id}/{version}/，且每个版本目录必须自包含 index.html、styles.css、app.js。`,
+        `模板源位于 ${ROOT_DIR}/src/templates/，内置 Skill 位于 ${PROJECT_SKILLS_DIR}；建页/迭代/双配置同步优先用 \`node ${ROOT_DIR}/tools/prota-page.mjs\`（init-canvas / iterate / sync），避免手改大型配置文件。`,
+        `页面目录遵守 src/pages/{project_id}/{page_id}/{version}/，严禁跨版本引用 CSS/JS；门户配置在工作区 data/projects.json 与工作区 portal/shell.js（勿改安装目录同名文件）。`,
         ...formatPagePathLines(session.context),
+        isGlobalContext
+            ? '开始项目级任务前，先查找工作区相关页面与文档，提炼产品目标与术语；没有依据时自行做出最小合理假设并在结果中说明。'
+            : '修改已有页面前，先读取当前版本源码、canvas-data.js（如有）和用户标注，把本轮请求视为最高优先级，保留无关功能与稳定身份。',
         isGlobalContext ? '' : `当前页面只能使用 ${session.context.relativePageDir} 作为版本目录；不要使用缺少项目名的旧路径 src/pages/${session.context.pageId}/${session.context.version}/。`,
-        '门户 Shell 文件在 portal/shell.js；项目根目录没有 shell.js，不要读取或修改根目录 shell.js。',
-        '不要跨版本引用 CSS 或 JS。',
-        '页面配置 data/projects.json 中历史 page 的 targetDevice 可能是 mobile、web、canvas；缺失时仍按 mobile 读取。既有 mobile-frame、web-frame、canvas-frame 页面与历史版本保持原样，不批量转换。',
-        '所有新增页面必须创建统一无限画布：targetDevice=canvas、pageMode=infinite-canvas，只复制 src/templates/infinite-canvas-document/ 文档入口；编辑器由产品共享 Runtime 提供，不复制或修改编辑器 JS/CSS，编辑器源码位于 src/templates/infinite-canvas/；仅注册一个顶层 page，内部画板放本版本 boards/、素材放 assets/，编辑前读取 canvas-data.js 保留对象 ID。',
-        '由 Agent 根据需求智能选择无限画布内各画板的手机 H5、桌面 Web、自定义尺寸或混合呈现及必要界面数量，不强制固定尺寸或 UI 框架，不为凑数牺牲生成质量。用户明确指定的视觉模板或 Web 框架只作用于合适的业务画板，不得污染编辑器。业务画板各自保存 index.html、styles.css、app.js，运行时只引用本版本资源，必须保留 iframe 隔离与 ZIP/Vercel 独立分享能力。创建后同步工作区配置，不改变历史页面。',
-        '模板风格包已经复制在 src/templates/design-systems/{style_id}/；用户选择风格时，优先读 DESIGN.md 和 USAGE.md，再按需使用 manifest.json、design-tokens.json、tokens.css、tailwind-v4.css、components.manifest.json、components.html。',
-        isGlobalContext ? '新增页面任务必须创建全新的 page_id/v1，不要把当前打开的 reader 或其它已有页面当作目标页面，也不要直接修改已有页面版本目录。' : '',
-        '如果用户明确要求“迭代版本”，需要复制当前版本目录到下一个版本，并同步更新当前工作区的 data/projects.json 与 portal/shell.js 中的 defaultData。外部工作区的 portal/shell.js 是元数据快照，不要修改程序安装目录中的同名源码文件。',
-        '如果没有明确要求迭代版本，请优先在当前版本目录内工作。',
+        '所有新建页面统一为无限画布（targetDevice=canvas、pageMode=infinite-canvas），仅保留共享 Runtime 文档入口，业务画板各自在 boards/{board_id}/ 下保存自包含的 index.html、styles.css、app.js，素材放 assets/，保持 iframe 隔离与 ZIP/静态分享离线可运行。既有 mobile/web/canvas-frame 历史页面保持原样。',
+        '只有用户明确选择视觉模板或 Web 框架时才读取对应模板文件；未选择时严禁读取或套用任何模板目录，完全由你自主决定视觉语言、信息层级与交互。',
+        isGlobalContext ? '新增页面任务必须创建全新的 page_id/v1，不要修改已有页面版本目录。' : '',
+        '仅在用户明确要求“迭代版本”时复制为下一个版本目录（推荐 `prota-page.mjs iterate`）；否则在当前版本目录内工作。',
         isProductDocDescriptor(descriptor, command)
             ? '当前目标是生成中文产品文档，重点描述产品行为、规则、边界条件与影响面。'
             : isAiReadyPrdDescriptor(descriptor, command)
                 ? '当前目标是生成 AI-Ready PRD：必须结合原型源码、标注、DOM 证据和截图，输出可直接交给开发 AI 使用的图文需求上下文。'
+            : isSkillDescriptor(descriptor, 'create-new-page') || descriptor.kind === 'message'
+                ? '高品质原型标准：充分发挥你的设计审美与前端工程能力，围绕真实业务场景确立鲜明统一的视觉语言、清晰版式层级与流畅微交互；预置丰富真实的中文演示数据，交付可操作的状态与交互闭环（筛选/切换/弹窗/校验/反馈/图表等），避免空洞占位、死按钮和多余的解释性副标题。生成后主动复核层级、对齐、溢出、关键反馈与窄视口表现并修复问题。'
             : isSkillDescriptor(descriptor, 'generate-page-prototype')
-                ? '当前目标是基于 skill 规范推进页面原型。优先分析当前版本和注解，再做克制且有方向的改动。'
+                ? '当前目标是基于 skill 规范推进页面原型。优先分析当前版本、注解和已有业务规则，先明确用户任务、关键状态与验收条件，再做有方向的改动；完成后用真实页面状态验证关键路径。'
                 : command?.systemHint
                     || skill?.systemHint
-                    || '请保持持续状态反馈：在思考、工具执行、等待用户补充时，都明确表达当前进展。'
+                    || '请先判断当前请求属于探索、决策、执行还是验收。探索和决策请求先给出分析，执行和修复请求直接推进最小完整方案，验收请求给出证据。保持持续状态反馈。'
     ].filter(Boolean).join('\n');
 }
 
@@ -3929,13 +3992,30 @@ async function inspectAiReadyPrdArtifact(session) {
 }
 
 async function inspectBusinessPrdArtifact(session) {
-    const projectId = session.context.projectId || 'readify';
+    const projectId = session.context.projectId || resolveDefaultProjectIdSync();
     const docsDir = path.join(getWorkspaceRoot(), 'src', 'pages', projectId, session.context.pageId, 'docs');
     const relativeDocsDir = path.posix.join('src', 'pages', projectId, session.context.pageId, 'docs');
-    const outputPath = path.join(docsDir, 'ai-ready-prd.md');
     try {
+        const entries = await fs.readdir(docsDir, { withFileTypes: true });
+        const markdownFiles = [];
+        for (const entry of entries) {
+            if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.md')) continue;
+            const outputPath = path.join(docsDir, entry.name);
+            const stat = await fs.stat(outputPath);
+            markdownFiles.push({ outputPath, name: entry.name, mtimeMs: stat.mtimeMs });
+        }
+        if (!markdownFiles.length) throw new Error('未找到业务 PRD 文档');
+        // The skill intentionally uses a meaningful requirement name as the
+        // filename. Prefer the conventional name when present, otherwise use
+        // the most recently written Markdown document in the page docs folder.
+        markdownFiles.sort((a, b) => {
+            const aPreferred = a.name === 'ai-ready-prd.md' ? 1 : 0;
+            const bPreferred = b.name === 'ai-ready-prd.md' ? 1 : 0;
+            return bPreferred - aPreferred || b.mtimeMs - a.mtimeMs;
+        });
+        const output = markdownFiles[0];
         const [docRaw, annotationsRaw] = await Promise.all([
-            fs.readFile(outputPath, 'utf8'),
+            fs.readFile(output.outputPath, 'utf8'),
             fs.readFile(path.join(session.context.pageDir, 'annotations.json'), 'utf8').catch(() => '[]')
         ]);
         const annotations = JSON.parse(annotationsRaw);
@@ -3951,8 +4031,8 @@ async function inspectBusinessPrdArtifact(session) {
         }
         return {
             ok: true,
-            path: path.posix.join(relativeDocsDir, 'ai-ready-prd.md'),
-            outputUrl: `${PORTAL_ORIGIN}/${path.posix.join(relativeDocsDir, 'ai-ready-prd.md')}`,
+            path: path.posix.join(relativeDocsDir, output.name),
+            outputUrl: `${PORTAL_ORIGIN}/${path.posix.join(relativeDocsDir, output.name)}`,
             annotationCount: Array.isArray(annotations) ? annotations.length : 0,
             moduleCount: useCaseCount,
             summary: `生成业务 AI-Ready PRD，整理 ${useCaseCount} 个需求用例，${hasEvidence ? '已生成截图证据包' : '未检测到截图证据包'}`
@@ -4167,7 +4247,11 @@ async function runProtectedSessionTask(session, descriptor, { internalInstructio
                 },
                 approval: (tool, input, record) => waitForApproval(session, tool, input, record),
                 question: (question, options, record) => waitForQuestionResponse(session, question, options, record),
-                onToolResult: () => isRunInterrupted(session, activeRun) ? undefined : emitLiveRunChanges(session, runId, activeRun)
+                onToolResult: (record) => {
+                    if (isRunInterrupted(session, activeRun)) return undefined;
+                    if (READ_ONLY_LIVE_TOOLS.has(String(record?.toolName || '').toLowerCase())) return undefined;
+                    return emitLiveRunChanges(session, runId, activeRun);
+                }
             });
             emitEvent(session, 'sdk_result', {
                 runId, subtype: 'success', isError: false, numTurns: finalResult.num_turns,
@@ -4181,6 +4265,12 @@ async function runProtectedSessionTask(session, descriptor, { internalInstructio
                 artifact = await inspectAiReadyPrdArtifact(session);
             } else if (isBusinessPrdDescriptor(descriptor, command)) {
                 artifact = await inspectBusinessPrdArtifact(session);
+            }
+            if (isAnyPrdDescriptor(descriptor, command) && !artifact?.ok) {
+                throw createClassifiedError(
+                    '模型调用已结束，但没有检测到可交付的 PRD 文档。请检查输出路径、文件名和文档是否实际写入后重试。',
+                    'artifact_missing'
+                );
             }
         }
 
@@ -5535,7 +5625,7 @@ async function handleDownloadZip(req, res) {
     let tempZipPath = null;
     try {
         const url = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
-        const projectId = url.searchParams.get('projectId') || 'readify';
+        const projectId = url.searchParams.get('projectId') || resolveDefaultProjectIdSync();
         const pageId = url.searchParams.get('pageId');
         const version = url.searchParams.get('version');
 

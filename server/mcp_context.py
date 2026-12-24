@@ -33,6 +33,8 @@ def safe_file(root, relative):
 
 
 def references(text):
+    # Commented-out legacy markup (common in exported prototypes) is not a dependency.
+    text = re.sub(r'<!--.*?-->', '', text, flags=re.S)
     # A location.href assignment is navigation. Keep href and other asset
     # references in HTML attributes and dynamically generated markup.
     patterns = [r'''(?:src|(?<!\blocation\.)href|poster)\s*=\s*["']([^"']+)["']''',
@@ -176,6 +178,72 @@ def build_context(root, static, filename, payload, application_root=None):
             path = selected.get(kind + 'Path', '').lstrip('/')
             if path and (path.startswith(prefix) or path.startswith(page_prefix + 'docs/')):
                 queue.append(path)
+        asset_suffixes = TEXT | IMAGES | {'.woff', '.woff2', '.ttf', '.otf', '.pdf', '.mp3', '.mp4', '.wasm'}
+
+        def exists_for_scan(path):
+            if path.startswith(('assets/', 'src/templates/')):
+                base_root = root if path.startswith('assets/') else application_root
+                return (base_root / path).is_file() or (static / path).is_file()
+            try:
+                return safe_file(static, path).is_file()
+            except ValueError:
+                return False
+
+        def resolve_reference(path, ref):
+            parsed = urlsplit(ref)
+            if parsed.scheme or parsed.netloc or not parsed.path or parsed.path.startswith('#'):
+                return parsed, None
+            raw = unquote(parsed.path)
+            resolved = os.path.normpath(raw.lstrip('/') if raw.startswith('/')
+                                        else str(Path(path).parent / raw)).replace(os.sep, '/')
+            # Navigational links are not static dependencies.
+            if Path(resolved).suffix.lower() not in asset_suffixes:
+                return parsed, None
+            # Browser CSS-in-JS strings such as cursor url(...) resolve against
+            # the board document root, not the script's own directory.
+            if path.lower().endswith(('.js', '.mjs')) and not raw.startswith('/') and not exists_for_scan(resolved):
+                relative = path[len(prefix):] if path.startswith(prefix) else ''
+                parts = relative.split('/')
+                document_root = prefix + parts[0] + '/' + parts[1] + '/' if len(parts) > 2 and parts[0] == 'boards' else prefix
+                alternative = os.path.normpath(document_root + raw).replace(os.sep, '/')
+                if Path(alternative).suffix.lower() in asset_suffixes and exists_for_scan(alternative):
+                    resolved = alternative
+            return parsed, resolved
+
+        # Only references reachable from the entry documents are publish
+        # dependencies. Legacy exported files still get indexed, but stale links
+        # in unreferenced leftovers must not block sharing the live page.
+        roots = [prefix + 'index.html'] + sorted(allowed_docs)
+        if state_file.is_file():
+            roots.append(prefix + 'canvas-data.js')
+        for kind in ['diagram', 'mindmap']:
+            path = selected.get(kind + 'Path', '').lstrip('/')
+            if path and (path.startswith(prefix) or path.startswith(page_prefix + 'docs/')):
+                roots.append(path)
+        reachable = set()
+        pending = [path for path in roots if path not in excluded and not path.endswith('prd-index.json') and not replaced_by_revision(path)]
+        while pending:
+            path = pending.pop(0)
+            if path in reachable or replaced_by_revision(path):
+                continue
+            reachable.add(path)
+            if path.startswith(('assets/', 'src/templates/')):
+                origin = safe_file(root if path.startswith('assets/') else application_root, path)
+                source = origin if origin.is_file() else None
+            else:
+                try:
+                    candidate = safe_file(static, path)
+                except ValueError:
+                    source = None
+                else:
+                    source = candidate if candidate.is_file() else None
+            if source is None or source.suffix.lower() not in TEXT:
+                continue
+            for ref in references(source.read_text(encoding='utf-8')):
+                parsed, resolved = resolve_reference(path, ref)
+                if resolved is not None:
+                    pending.append(resolved)
+
         seen = set()
         while queue:
             path = queue.pop(0)
@@ -205,20 +273,16 @@ def build_context(root, static, filename, payload, application_root=None):
                 page['entryResourceId'] = rid
             if path in allowed_docs:
                 page['documents'].append({'resourceId': rid, 'name': file.name, 'prototypeVersion': version})
-            if file.suffix.lower() in TEXT:
+            if path in reachable and file.suffix.lower() in TEXT:
                 for ref in references(file.read_text(encoding='utf-8')):
-                    parsed = urlsplit(ref)
+                    parsed, resolved = resolve_reference(path, ref)
                     if parsed.scheme or parsed.netloc:
                         if parsed.scheme in {'http', 'https'} or parsed.netloc:
                             external.add(ref)
                         continue
-                    if not parsed.path or parsed.path.startswith('#'):
+                    if resolved is None:
                         continue
-                    resolved = os.path.normpath(unquote(parsed.path).lstrip('/') if parsed.path.startswith('/')
-                                                else str(Path(path).parent / unquote(parsed.path))).replace(os.sep, '/')
-                    # Navigational links are not static dependencies.
-                    if Path(resolved).suffix.lower() not in TEXT | IMAGES | {'.woff', '.woff2', '.ttf', '.otf', '.pdf', '.mp3', '.mp4', '.wasm'}:
-                        continue
+                    reachable.add(resolved)
                     queue.append(resolved)
         if selected.get('prdContent') and chosen in allowed_docs:
             # Freeze exactly the content embedded in this share, including unsaved document text.

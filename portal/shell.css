@@ -2789,6 +2789,13 @@ body.is-share-mode--multi-page .page-selector-trigger:hover .page-selector-arrow
 /* Scrollbar */
 ::-webkit-scrollbar {
     width: 6px;
+    height: 6px;
+}
+::-webkit-scrollbar-button {
+    display: none;
+}
+::-webkit-scrollbar-corner {
+    background: transparent;
 }
 ::-webkit-scrollbar-track {
     background: transparent;
@@ -7173,8 +7180,6 @@ body.is-share-mode--multi-page .page-selector-trigger:hover .page-selector-arrow
     tab-size: 2;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
-    scrollbar-width: thin;
-    scrollbar-color: rgba(100, 116, 139, 0.42) transparent;
 }
 
 .agent-code-block::-webkit-scrollbar {
@@ -7380,8 +7385,6 @@ body.is-share-mode--multi-page .page-selector-trigger:hover .page-selector-arrow
     overflow-y: auto;
     overflow-x: hidden;
     background: rgba(2, 6, 23, 0.42);
-    scrollbar-width: thin;
-    scrollbar-color: rgba(100, 116, 139, 0.42) transparent;
 }
 
 .agent-feedback-context__body::-webkit-scrollbar {
@@ -7469,10 +7472,14 @@ body.is-share-mode--multi-page .page-selector-trigger:hover .page-selector-arrow
     font-weight: 700;
 }
 
-.agent-workbench,
-.agent-workbench * {
-    scrollbar-width: thin;
-    scrollbar-color: rgba(71, 85, 105, 0.5) transparent;
+/* Standard scrollbar properties take precedence over WebKit pseudo-elements.
+   Use them only where the custom WebKit scrollbar is unavailable. */
+@supports not selector(::-webkit-scrollbar) {
+    .agent-workbench,
+    .agent-workbench * {
+        scrollbar-width: thin;
+        scrollbar-color: rgba(71, 85, 105, 0.5) transparent;
+    }
 }
 
 .agent-workbench *::-webkit-scrollbar {

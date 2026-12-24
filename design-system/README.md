@@ -11,6 +11,12 @@ design-system/product.tokens.json  ← 唯一 Token 源文件
      ├─ infinite-canvas/styles.css       ← 只同步产品编辑器 Token，自包含分享
      └─ drawio/editor-prota.css          ← 只同步第三方应用外壳 Token
 
+design-system/agent-themes.json    ← Agent 主题色系与组件预设源（4 浅 + 4 深）
+  └─ npm run ui:tokens
+     ├─ portal/agent/themes.css           ← 自动推导的 --at-* 语义变量与组件覆盖规则
+     └─ portal/agent/themes.generated.js  ← 供设置面板与主题控制器读取的元数据
+portal/agent/components.css        ← 抽象后的 Agent 组件样式（仅消费 --at-*）
+
 portal/ui/components.css                ← 新产品 UI 复用的 pui-* 控件
 portal/ui/showcase.html                 ← 可交互的视觉参照页
 docs/prota-ui-guidelines.md             ← 设计、交互、Review 规范

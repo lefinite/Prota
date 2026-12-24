@@ -13,7 +13,7 @@ import urllib.parse
 import uuid
 import webbrowser
 from server import workspace
-from server.deployer import read_vercel_auth, deployment_environment, vercel_api, configure_vercel
+from server.deployer import read_vercel_auth, deployment_environment, vercel_api, configure_vercel, resolve_node_executable, with_node_on_path
 
 _lock = threading.RLock()
 _auth_refresh_lock = threading.Lock()
@@ -137,11 +137,11 @@ def cancel():
 
 
 def cli(args, timeout=120, **kwargs):
-    node = shutil.which('node')
+    node = resolve_node_executable()
     if not node:
         raise ValueError('分享工具尚未准备好，请关闭后重新双击 Prota。')
     process = subprocess.Popen([node, str(workspace.APP_ROOT / 'scripts/vercel-cli.mjs'), *args],
-                               env={**deployment_environment(), 'CI': '1', 'NO_COLOR': '1', 'VERCEL_TELEMETRY_DISABLED': '1'},
+                               env=with_node_on_path({**deployment_environment(), 'CI': '1', 'NO_COLOR': '1', 'VERCEL_TELEMETRY_DISABLED': '1'}, node),
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                start_new_session=True,
                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0, **kwargs)
@@ -175,10 +175,10 @@ def authenticate(cancelled):
         except (ValueError, subprocess.TimeoutExpired):
             pass
     update(state='authorizing', step=1, message='请在浏览器中登录并授权 Vercel，完成后会自动继续。')
-    node = shutil.which('node')
+    node = resolve_node_executable()
     if not node:
         raise ValueError('分享工具尚未准备好，请重新双击 Prota。')
-    env = {**deployment_environment(), 'CI': '1', 'NO_COLOR': '1', 'VERCEL_TELEMETRY_DISABLED': '1'}
+    env = with_node_on_path({**deployment_environment(), 'CI': '1', 'NO_COLOR': '1', 'VERCEL_TELEMETRY_DISABLED': '1'}, node)
     process = subprocess.Popen([node, str(workspace.APP_ROOT / 'scripts/vercel-cli.mjs'), 'login'],
                                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True,

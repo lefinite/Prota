@@ -57,7 +57,7 @@ export function adaptProvider(config, { catalog = [], capabilities = config.mode
     const fallbackInput = modalityCandidates[0]?.input;
     const agreedInput = Array.isArray(fallbackInput) && modalityCandidates.every(model =>
         Array.isArray(model.input) && JSON.stringify([...model.input].sort()) === JSON.stringify([...fallbackInput].sort()));
-    if (!metadata) warnings.push(agreedInput
+    if (!metadata && !Object.keys(capabilities).length) warnings.push(agreedInput
         ? 'Input modalities inherited from matching model IDs across supported APIs; other capabilities require explicit configuration.'
         : 'Model capabilities are not in the pinned Pi catalog; default text-only metadata applies unless explicitly configured.');
     const model = { id: config.model };

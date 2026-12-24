@@ -2,7 +2,7 @@
 // than blocking unrelated PRs; newly introduced violations fail the build.
 const productCss = path => /^portal\/.*\.css$/.test(path) || path === 'src/templates/infinite-canvas/styles.css';
 const productHtml = path => /^portal\/.*\.html$/.test(path);
-const generatedCss = new Set(['portal/ui/tokens.css']);
+const generatedCss = new Set(['portal/ui/tokens.css', 'portal/agent/themes.css']);
 const generatedAliases = {
   'src/templates/infinite-canvas/styles.css': /\s*--(?:accent|accent-ink|line|muted):/,
   'portal/modules/drawio/editor-prota.css': /\s*--(?:primary-color|primary-hover-color|border-color|text-color):/

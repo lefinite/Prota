@@ -58,9 +58,10 @@ print(json.dumps({'content':str(content),'entry':payload['canvasEntryPath'],'has
  let ready=false;for(let i=0;i<100;i++){try{if((await fetch(base+'/api/workspace')).ok){ready=true;break;}}catch{}await new Promise(r=>setTimeout(r,100));}assert.ok(ready,logs);
  browser=await chromium.launch({headless:true});
  const context=await browser.newContext({viewport:{width:1440,height:1000}}),a=await context.newPage(),b=await context.newPage();
+ await context.route('https://fonts.googleapis.com/**',route=>route.abort());
  const errors=[];for(const p of [a,b])p.on('pageerror',e=>errors.push(e.message));
  const wait=p=>p.waitForFunction(()=>protaCanvas?.shellFormat==='shared-v1'&&document.documentElement.dataset.protaCanvasReady==='true');
- for(const [page,id] of [[a,'a'],[b,'b']]){await page.goto(base+`/src/pages/demo/${id}/v1/index.html`);await wait(page);}
+ for(const [page,id] of [[a,'a'],[b,'b']]){await page.goto(base+`/src/pages/demo/${id}/v1/index.html`);await wait(page);assert.equal(await page.locator('#share-tip').isVisible(),false);}
  await a.locator('#scene-nav').click();assert.equal(await a.locator('#scene-nav').textContent(),'Contents scene');
  const original=await fs.readFile(path.join(root,'src/pages/demo/a/v1/canvas-data.js'));
  const hash1=await a.evaluate(()=>protaCanvas.runtimeHash);
@@ -124,6 +125,7 @@ print(json.dumps({'content':str(content),'entry':payload['canvasEntryPath'],'has
   assert.equal(await starting.locator('#first-board').isVisible(),false,'share never paints add-board during initialization');
   assert.equal(await starting.locator('#empty-agent').isVisible(),false,'share never paints the Agent action during initialization');
   assert.equal(await starting.locator('.creation-tools').isVisible(),false,'share hides author toolbar before app initialization');
+  assert.equal(await starting.locator('#share-tip').isVisible(),false,'share hides the guide while loading');
  }
  await startupCDP.detach();
  releaseStartup();
@@ -135,13 +137,59 @@ print(json.dumps({'content':str(content),'entry':payload['canvasEntryPath'],'has
  await canvas.frameLocator('.node[data-id=home] iframe').locator('button').waitFor();
  await canvas.waitForFunction(()=>protaCanvas.connections.getRoutes().find(r=>r.id==='anchored')?.points.length>0);
  assert.equal(await canvas.locator('.connection-line').count(),1,'legacy control anchor survives real frozen share path');
- for(const width of [1440,1024,860]){
+ const guide=canvas.getByRole('group',{name:'交互预览'}), start=guide.getByRole('button',{name:'体验原型'}), back=guide.getByRole('button',{name:'返回画布'});
+ const artboard=canvas.locator('.node[data-id=home]');
+ const businessAction=canvas.frameLocator('.node[data-id=home] iframe').locator('button');
+ for(const width of [1440,1024,860,390]){
   await shared.setViewportSize({width,height:900});
   await canvas.evaluate(()=>protaCanvas.focus(['home','rect']));
   await canvas.waitForFunction(()=>protaCanvas.connections.getRoutes().find(r=>r.id==='anchored')?.points.length>0);
   await shared.waitForTimeout(220);
   assert.equal(await canvas.locator('.connection-line').count(),1,'share resize/focus keeps the control relation');
+  const guideBox=await guide.boundingBox(), stageBox=await canvas.locator('#stage').boundingBox();
+  assert.ok(guideBox && guideBox.x >= stageBox.x && guideBox.x + guideBox.width <= stageBox.x + stageBox.width,'guide stays in the share viewport');
   await shared.screenshot({path:`/tmp/prota-shared-anchor-${width}.png`});
+ }
+ await shared.setViewportSize({width:1440,height:900});
+ await start.focus();
+ await shared.keyboard.press('Enter');
+ await back.waitFor();
+ assert.equal(await start.isVisible(),false,'activation clears the introduction');
+ await businessAction.click();
+ assert.equal(await businessAction.textContent(),'Clicked');
+ await shared.keyboard.press('Escape');
+ await guide.waitFor({state:'hidden'});
+ assert.equal(await artboard.evaluate(el=>el.classList.contains('interacting')),false);
+ assert.equal(await canvas.locator('#stage').evaluate(el=>el===el.ownerDocument.activeElement),true);
+ await artboard.locator('.node-content').dblclick({position:{x:20,y:40}});
+ await back.click();
+ await guide.waitFor({state:'hidden'});
+ assert.equal(await artboard.evaluate(el=>el.classList.contains('interacting')),false);
+ const touchContext=await browser.newContext({hasTouch:true,isMobile:true,viewport:{width:390,height:844}});
+ touchContext.setDefaultTimeout(10000);
+ await touchContext.route('https://fonts.googleapis.com/**',route=>route.abort());
+ try {
+  const touch=await touchContext.newPage();
+  await touch.goto(origin+'/shares/a-v1-static.html');
+  await touch.locator('input[name=password]').fill('test-pass');
+  await touch.locator('button[type=submit]').tap();
+  const touchCanvas=touch.frameLocator('#mainIframe');
+  const touchStart=touchCanvas.getByRole('button',{name:'体验原型'});
+  await touchStart.waitFor();
+  await touch.screenshot({path:'/tmp/prota-share-guide-390.png'});
+  await touchStart.tap();
+  await touchCanvas.getByRole('button',{name:'返回画布'}).waitFor();
+  const touchAction=touchCanvas.frameLocator('.node[data-id=home] iframe').getByRole('button',{name:'Business action'});
+  await touchAction.tap();
+  await touch.screenshot({path:'/tmp/prota-share-preview-390.png'});
+  await touchCanvas.frameLocator('.node[data-id=home] iframe').getByRole('button',{name:'Clicked'}).waitFor();
+  await touchCanvas.getByRole('button',{name:'返回画布'}).tap();
+  assert.equal(await touchCanvas.locator('#share-tip').isVisible(),false);
+  await touch.reload();
+  await touchCanvas.getByRole('button',{name:'关闭预览引导'}).tap();
+  assert.equal(await touchCanvas.locator('#share-tip').isVisible(),false);
+ } finally {
+  await touchContext.close();
  }
  assert.deepEqual(await fs.readFile(path.join(fixture.content,path.dirname(fixture.entry),'canvas-data.js')),original,'share compatibility does not rewrite saved anchors');
  const response=await context.request.get(origin+runtime);assert.equal(response.status(),200);assert.match(response.headers()['cache-control'],/private.*no-store/);
@@ -161,7 +209,7 @@ print(json.dumps({'content':str(content),'entry':payload['canvasEntryPath'],'has
  await offline.locator('.node[data-id=home] .node-content').dblclick({position:{x:20,y:20}});await offline.frameLocator('.node[data-id=home] iframe').getByRole('button',{name:'Business action'}).click();assert.equal(await offline.frameLocator('.node[data-id=home] iframe').locator('button').textContent(),'Clicked');
  const diagram=await offline.evaluate(async()=>{const holder=document.createElement('div');holder.append(CanvasMarkdown.render('```mermaid\nflowchart LR\nA-->B\n```'));document.body.append(holder);await CanvasMarkdown.mount(holder);return holder.querySelector('.canvas-mermaid').dataset.state;});assert.equal(diagram,'ready');
  assert.deepEqual(requests,[],'offline editor makes no HTTP requests');assert.deepEqual(errors,[]);
- console.log('PASS shared A/B hot update without version bump; legacy compatibility/migration; lightweight creation; GET/HEAD allowlist; iframe isolation; real prepare+private gateway after product shutdown; pinned hash; password, expiry and ZIP; extracted file:// offline including Mermaid');
+ console.log('PASS shared A/B hot update without version bump; legacy compatibility/migration; lightweight creation; GET/HEAD allowlist; iframe isolation; real prepare+private gateway; keyboard, double-click and touch share preview; pinned hash; password, expiry and ZIP; extracted file:// offline including Mermaid');
 } finally {
  releaseStartup?.();
  await browser?.close();if(bridge){bridge.kill('SIGTERM');}if(gateway)await new Promise(r=>gateway.close(r));await fs.rm(temp,{recursive:true,force:true});

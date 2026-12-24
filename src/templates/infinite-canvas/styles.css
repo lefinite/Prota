@@ -947,32 +947,44 @@ body.board-annotating .node.interacting iframe {
   display: none;
 }
 .share-tip {
-  position: absolute;
-  bottom: 22px;
+  top: 12px;
   left: 50%;
-  transform: translateX(-50%);
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 8px 15px;
-  background: rgba(38, 41, 52, .88);
-  color: #f2f3f7;
-  font-size: 12px;
-  border-radius: 999px;
-  box-shadow: 0 6px 24px rgba(20, 24, 38, .18);
-  backdrop-filter: blur(10px);
-  pointer-events: none;
+  translate: -50% 0;
+  width: max-content;
+  max-width: calc(100% - 24px);
+  gap: 4px;
+  padding: 4px;
+  font-size: 13px;
   z-index: 6;
-  animation: float-in .2s cubic-bezier(.2, .8, .3, 1);
-  transition: opacity .35s;
+  animation: none;
+}
+.share-tip > span {
+  padding-inline: 8px;
+  line-height: 1.45;
+}
+.share-tip button {
+  min-height: 36px;
+  border-radius: 8px;
+}
+.share-tip button.primary {
+  background: var(--accent-ink);
+}
+.share-tip button.primary:hover {
+  background: color-mix(in srgb, var(--accent-ink) 87%, black);
+}
+.share-tip button.primary:active {
+  background: color-mix(in srgb, var(--accent-ink) 75%, black);
+}
+#share-tip-dismiss {
+  min-width: 36px;
 }
 .share-tip svg.icon {
-  width: 13px;
-  height: 13px;
-  color: #a9b1ff;
+  width: 16px;
+  height: 16px;
 }
-.share-tip.hide {
-  opacity: 0;
+@media (pointer: coarse) {
+  .share-tip button { min-height: 40px; }
+  #share-tip-dismiss { min-width: 40px; }
 }
 #notice {
   position: absolute;
@@ -1026,7 +1038,7 @@ body.agent-working .node.selected:after {
   pointer-events: none;
 }
 /* Loading is not an editable empty document. Paint chrome only after startup completes. */
-html:not([data-prota-canvas-ready="true"]) :is(#stage,.creation-tools,.right-tools,.canvas-identity,.canvas-section-nav){visibility:hidden}
+html:not([data-prota-canvas-ready="true"]) :is(#stage,.creation-tools,.right-tools,.canvas-identity,.canvas-section-nav,.share-tip){visibility:hidden}
 [data-canvas-author-only][hidden],
 body.readonly .creation-tools,
 body.readonly #first-board,
@@ -1768,6 +1780,12 @@ body.agent-working .board-agent {
 #properties :is(.field-color,.field-textColor,.field-strokeColor) .inspector-color-control > .inspector-opacity-control { flex: 0 0 65px; height: 24px; border: 0; border-left: 1px solid #fff; border-radius: 0; background: transparent; box-shadow: none; }
 #selection-tools button { justify-content: center; width: 34px; height: 34px; padding: 0; }
 
+#stage.panning #world {
+  will-change: transform;
+}
+.node.board .node-content {
+  contain: layout style;
+}
 #properties :is(.field-opacity,.field-strokeWidth) { grid-column: 1/-1; }
 #properties :is(.field-opacity,.field-strokeWidth) > .field-label { flex: 0 0 var(--inspector-label-width); }
 #properties :is(.field-x,.field-y,.field-width,.field-height,.field-fontSize,.field-lineHeight,.field-letterSpacing,.field-radius) > .field-label { flex: 0 0 22px; }

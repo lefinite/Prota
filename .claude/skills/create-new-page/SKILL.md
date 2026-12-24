@@ -5,47 +5,36 @@ description: 在当前项目中新建可运行的无限画布首版原型，由 
 
 # 创建新页面
 
-在当前项目中新建页面并交付可交互的首版 Demo。对用户说明与页面文案默认中文；标识符和文件名使用英文。
+在当前项目中新建页面并交付高完成度、可真实交互的首版 Demo。对用户说明与页面文案默认中文；标识符和文件名使用英文。
 
 ## 统一创建模式
 
-**所有新建页面都使用无限画布**。顶层页面始终保存 `targetDevice: "canvas"`、`pageMode: "infinite-canvas"`；手机 H5、桌面 Web、自定义布局只是内部画板的表现形式，不能注册为独立顶层页面，也不能写入顶层 `targetDevice`。
+**所有新建页面统一使用无限画布**：顶层页面始终保存 `targetDevice: "canvas"`、`pageMode: "infinite-canvas"`；手机 H5、桌面 Web、自定义布局只是内部画板的表现形式，不注册为独立顶层页面。
 
-1. 根据用户需求和项目上下文判断**每个画板**的合适尺寸、内容、交互与位置。手机 App 流程适合手机尺寸的 H5 画板；网站与管理后台适合桌面 Web 画板；小组件、设计系统、对比与实时配置等适合自定义画板；同一画布可混用。
-2. 单界面需求只创建一个业务画板；明确列出多个界面则创建所需的各画板；完整业务流程自主决定合理界面数量。不要凑数量、简化生成质量或要求用户逐个重复操作。
-3. 用户明确的文字要求高于 Agent 推断；没有指定的技术选型与视觉方向完全自主决定。不要把旧 `mobile-frame` / `web-frame` / `canvas-frame` 当作新的顶层页面类型。
-4. 生成的 HTML、CSS、JS 及交互不被预设 UI 框架或设备外框限制；局部可以出现设备外观，画布本身不要套上手机框。
-5. 模板只约束合适业务画板的视觉表达，**不得改变画布编辑器的工具栏、右键菜单、样式**。未选模板即为 Agent 智能选择，不受旧缓存选项影响。
+1. 优先用安装目录工具一步完成目录创建、共享 Runtime 入口复制与双配置同步（避免手改大型 JSON / `shell.js`）：
+   ```bash
+   node <APP_ROOT>/tools/prota-page.mjs init-canvas --project <projectId> --page <pageId> --name "<页面名>"
+   ```
+2. 无限画布布局、`edges` 连线与状态契约速查见 `src/templates/infinite-canvas/AGENT-SPEC.md`（无需通读长篇 `README.md`）。
+3. 自主判断每个画板的合适尺寸、数量与空间关系：单界面需求生成一个画板；多界面或完整流程按需拆分并一次全部完成，可用 `edges` 连接流程关系。手机 App 适合 `390×844` / `412×915`，桌面 Web 适合 `1440×900`，小组件与配置器可自定义尺寸，同一画布可混用。
+4. 用户明确的文字要求高于 Agent 推断；未指定时不得把旧 `mobile-frame` / `web-frame` / `canvas-frame` 当作新页面类型，也不复制或修改编辑器文件。
 
-### 可选模板
+## 原型创作与审美原则
 
-- **视觉风格**：当 Portal 给出 `### 选定的视觉模板` 时，读取该模板的 DESIGN.md、USAGE.md 及必要设计资源；把 Token、排版与视觉语言应用到适合的业务画板。模板原先按“移动端”归类不意味着新画布只能创建手机画板。
-- **Web 框架参考**：当 Portal 给出 `### 选定的 Web 框架参考` 时，读取精确指定的 `src/templates/framework-skills/{id}/SKILL.md` 和 [Web 框架执行规则](references/web-framework.md)。所选框架的设计语言与组件行为应用于适合的 Web 画板，其余画板仍由 Agent 自主设计。
-- 不得同时混用多套 Web 主 UI 框架，不得把模板资源放到业务版本外或引入运行时对 Skill 文件的引用；参考框架需要转成画板自己的静态 HTML/CSS/JS。
+- **释放创造力（未选模板时）**：当 Portal 未给出 `### 选定的视觉模板` 或 `### 选定的 Web 框架参考` 时，**严禁浏览、读取或套用任何设计系统/模板目录或无关历史页面风格**。根据产品领域自由确立鲜明且协调的视觉语言、版式节奏、色彩系统、层级对比与微动效，不落入千篇一律的“极简白框占位”或“默认紫色渐变卡片墙”。
+- **真实可操作的交互闭环**：交付完整的前端状态机与交互反馈——如搜索/筛选/排序、Tab/视图切换、抽屉/弹窗/Toast、表单校验与联动、SVG/Canvas 图表及图形化表达、键盘/悬浮/过渡微交互。拒绝空模板、死按钮与占位符。
+- **丰富的领域数据**：预置贴近真实业务场景、有区分度且自洽的中文示例数据，让首屏即具有真实产品的密度、秩序与可信度。
+- **精准克制的界面表达**：避免无意义的解释性副标题与冗长引导语，让视觉层级、留白与交互反馈自解释（克制的是多余废话，不是削减功能与质感）。
+
+## 可选模板（仅当 Portal 明确给出时读取）
+
+- **视觉风格**：当 Portal 给出 `### 选定的视觉模板` 时，读取指定的 DESIGN.md、USAGE.md 及必要 Token，仅应用于适合的业务画板；不以模板原分类限制画板尺寸。
+- **Web 框架参考**：当 Portal 给出 `### 选定的 Web 框架参考` 时，读取精确指定的 `src/templates/framework-skills/{id}/SKILL.md` 和 [Web 框架执行规则](references/web-framework.md)，转化为静态原生 HTML/CSS/JS，不引入运行时外部依赖。
+- 不得同时混用多套 Web 主 UI 框架；模板不得改变无限画布编辑器外壳。
 
 ## 运行上下文与交付约束
 
-- Portal 执行上下文中的 `projectId` 是当前项目的唯一依据，不从配置重新推断；没有上下文时才读取工作区 `data/projects.json` 的 `activeProjectId`，无效时取第一个未删除项目，禁止硬编码 `readify`。
-- 模板和内置 Skill 从产品安装目录读取；页面、配置、会话和附件写入运行上下文指定的工作区，不写入产品安装目录。
-- 新页面创建于 `src/pages/{project_id}/{page_id}/v1/`。未给定 `page_id` 时按功能取唯一的语义化英文标识。
-- 每个版本保存独立的画布文档和全部 `boards/`、`assets/`；编辑器使用产品共享 Runtime，分享与 ZIP 由统一打包器固定并内置 Runtime；每个业务画板自包含 `index.html`、`styles.css`、`app.js`。不得跨页面或版本引用 CSS/JS，业务画板运行时不引用模板或 Skill 目录。
-- 同步工作区 `data/projects.json` 与工作区 `portal/shell.js` 的 `defaultData` 元数据快照，保存 `targetDevice: "canvas"`、`pageMode: "infinite-canvas"`。产品安装目录的 `portal/shell.js` 保持空白默认数据。
-- Demo 仍在 iframe 内加载，保留版本切换、标注、截图和分享能力。
-
-## 实现无限画布
-
-- 是项目下的一种页面模式，不是项目总览。注册为一个 page，保存 `targetDevice: "canvas"` 和 `pageMode: "infinite-canvas"`；不得把 infinite-canvas 写进 targetDevice。
-- 只复制产品安装目录 `src/templates/infinite-canvas-document/` 到新页面版本目录，并阅读 `src/templates/infinite-canvas/README.md`。编辑器由产品共享 Runtime 提供；不复制或修改工具层 JS/CSS、启动入口与 Runtime。业务文件放在 boards/ 和 assets/。
-- 在 `canvas-data.js` 中添加画板与素材对象。画板业务界面在本版本 `boards/{board_id}/index.html`、`styles.css`、`app.js` 中实现，节点 src 指向 `boards/{board_id}/index.html`。子画板不在项目配置中注册。
-- 图片等资源放本版本 assets/，禁止跨版本引用。迭代复制整个版本，包括布局、画板和图片。
-- 对所有新建页面使用此模式；历史 mobile、web、canvas-frame 页面及其版本不做自动升级或重写。
-- 修改已有画布前读取最新 canvas-data.js，保持未涉及对象与 ID，不覆盖浏览器未保存的布局。
-- 编辑器运行时需包含 canvas-core.js。parentId 表示容器关系，坐标使用世界坐标；用户选中对象时默认只修改该对象及其后代。生成画板界面后自动设置 src，不让用户手填路径；不得替换编辑器运行文件。
-
-## 完成检查
-
-- 首版有真实内容与核心交互反馈，无空模板、死按钮或无意义的业务模块。
-- 预览在所选呈现方式下完整可见，窄窗口不遮挡主要操作；自由画布不被整体缩进手机框。
-- 新页面已注册到正确项目，`targetDevice: "canvas"`、`pageMode: "infinite-canvas"`，两份工作区配置同步。
-- 分享与 ZIP 产物自包含并可独立打开，分享与截图保留实际呈现方式。
-- 总结所选呈现方式、页面路径、关键交互与验证结果。
+- `projectId` 以 Portal 运行上下文为唯一依据；禁止硬编码 `readify`。
+- 每个业务画板在 `boards/{board_id}/` 下自包含 `index.html`、`styles.css`、`app.js`，并实现 `window.ProtaBoardState`（`version: 1, capture(), restore(data)`）以支持固定/恢复状态。
+- 所有资源使用本版本相对路径或内联 SVG/CSS/JS，不依赖外网 CDN、模板目录或其它版本，确保在 iframe、ZIP 与离线 `file://` 下可独立运行。
+- 完成后简短说明页面路径、各画板呈现形式、核心交互与验证结果。

@@ -5,6 +5,7 @@ import { sessionIndicator, groupSessionsByPage, sessionPageGroupKey } from './ag
 import { filterPageTree, normalizePageSearch } from './modules/page-search/index.js';
 import { ModelLibrary, ownModelOptions } from './agent/model-library.js';
 import { renderModelMenu } from './agent/model-menu.js';
+import { applyAgentTheme, loadAgentThemeConfig } from './agent/theme.js';
 import { MagpieController, MAGPIE_ID, isMagpie, statusText, applyBindingView, effectiveReasoningConfig } from './agent/magpie.js';
 import { requestPiChoice, flattenPiTree } from './agent/pi-session-dialog.js';
 import { PreviewController } from './preview/controller.js';
@@ -19,7 +20,7 @@ import { ShareManager } from './modules/sharing/manager.js';
 import { UnifiedSettings } from './modules/settings/index.js';
 import { formatShareText, prepareShareDraft, passwordShareUrl } from './modules/sharing/copy.js';
 import { requestShareOptions } from './modules/sharing/dialog.js';
-import { showShareProgress } from './modules/sharing/progress.js';
+import { showShareProgress, readShareResult } from './modules/sharing/progress.js';
 import { renderShareNavigation } from './modules/sharing/navigation.js';
 import { downloadPageArchive } from './modules/sharing/download.js';
 import { VercelConnection } from './modules/settings/vercel.js';
@@ -143,7 +144,9 @@ class DemoShell {
         this.skillStatusFilter = 'enabled';
         this.skillSearchQuery = '';
         this.newPageStyleId = 'default';
-        this.newPageFrameworkId = 'ant-design-skill';
+        // No framework or style is selected by default. Clear any legacy cached
+        // selection so stale preferences can never leak into a later agent run.
+        this.newPageFrameworkId = null;
         this.newPageTemplateKind = 'auto';
         this.newPageTargetDevice = 'infinite-canvas';
         this.newPageStyleDropdownOpen = false;
@@ -151,10 +154,8 @@ class DemoShell {
         this.newPageFrameworkZoomEl = null;
         this.newPageGeneratedPrompt = '';
         try {
-            const storedFramework = window.localStorage.getItem(workspaceStorageKey('readify:pending-framework'));
-            if (NEW_PAGE_WEB_FRAMEWORKS.some((item) => item.id === storedFramework)) {
-                this.newPageFrameworkId = storedFramework;
-            }
+            window.localStorage.removeItem(workspaceStorageKey('readify:pending-framework'));
+            window.localStorage.removeItem(workspaceStorageKey('readify:pending-template'));
         } catch {}
         this.skillImportModalOpen = false;
         this.templateDetailOpen = false;
@@ -231,8 +232,12 @@ class DemoShell {
         this.feedbackItems = [];
         this.pendingFeedbackItem = null;
 
-        this.agentDebugMode = new URLSearchParams(window.location.search).has('agentDebug');
-        this.agentApiBase = `http://${window.location.hostname === 'localhost' ? 'localhost' : '127.0.0.1'}:8081`;
+        const launchParams = new URLSearchParams(window.location.search);
+        this.agentDebugMode = launchParams.has('agentDebug');
+        const launchAgentPort = Number(launchParams.get('agentPort'));
+        const agentPort = Number.isInteger(launchAgentPort) && launchAgentPort > 0 && launchAgentPort <= 65535
+            ? launchAgentPort : 8081;
+        this.agentApiBase = `http://${window.location.hostname === 'localhost' ? 'localhost' : '127.0.0.1'}:${agentPort}`;
         this.agentApi = new ReadifyAgent.ApiClient({ baseURL: this.agentApiBase });
         this.agentProviderPresets = AGENT_PROVIDER_PRESET_FALLBACK;
         this.agentAvailableSkills = AGENT_SKILL_FALLBACK;
@@ -258,6 +263,7 @@ class DemoShell {
         this._agentSessionSearchTimer = null;
         this.agentWorkbenchOpen = this.isShareMode ? false : this.readAgentStorage('workbench-open', false);
         this.agentPanelWidth = this.readAgentStorage('panel-width', 660);
+        applyAgentTheme(loadAgentThemeConfig());
         this._agentResizeState = null;
         this._resizeAnimationFrame = null;
         this.agentConfigModalOpen = false;
@@ -3878,14 +3884,13 @@ class DemoShell {
                     pageId: shareTarget.pageId, version: shareTarget.version, access });
                 access = draft.access;
                 if (!copiedBeforePublish) copiedBeforePublish = await this.copyTextToClipboard(draft.text);
-                if (!copiedBeforePublish) throw Error('无法复制分享信息，请允许剪贴板访问后重试。');
-                progress.update('分享信息已复制 · 发布完成后生效');
+                progress.update(10, '生成分享文件');
             }
             const normalizedShareType = ['public', 'static'].includes(shareType) ? shareType : 'local';
-            if (shareType !== 'static') progress.update('正在生成分享文件');
+            if (shareType !== 'static') progress.update(10, '生成分享文件');
             const response = await fetch('/api/share-page', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
                 body: JSON.stringify({
                     projectId: shareTarget.projectId,
                     pageId: shareTarget.pageId,
@@ -3898,29 +3903,28 @@ class DemoShell {
                     prdPath: shareTarget.prdPath,
                     prdSelection: shareTarget.prdSelection
                 }),
-                signal: AbortSignal.timeout(normalizedShareType === 'static' ? 330000 : 8000)
+                signal: AbortSignal.timeout(normalizedShareType === 'static' ? 1200000 : 300000)
             });
 
             if (!response.ok) {
                 throw new Error(await response.text() || '分享页生成失败');
             }
 
-            const result = await response.json();
-            if (normalizedShareType === 'static' && result.deployWarning) {
-                throw new Error(`分享文件已生成到本地，但 Vercel 部署失败：${result.deployWarning}`);
-            }
+            const result = await readShareResult(response, progress, normalizedShareType === 'static');
             const rawUrl = result.url || result.path || '';
             const shareUrl = /^https?:\/\//i.test(rawUrl)
                 ? rawUrl
                 : new URL(rawUrl, window.location.href).href;
-            const copied = draft ? copiedBeforePublish : await this.copyTextToClipboard(formatShareText({ url: shareUrl, expiresAt: result.access?.expiresAt, password: access?.password }));
+            const copied = copiedBeforePublish || await this.copyTextToClipboard(draft?.text || formatShareText({ url: shareUrl, expiresAt: result.access?.expiresAt, password: access?.password }));
             progress.finish({ url: passwordShareUrl(shareUrl, access?.password), copied,
                 text: draft?.text || formatShareText({ url: shareUrl, expiresAt: result.access?.expiresAt, password: access?.password }),
                 copy: text => this.copyTextToClipboard(text)
             });
         } catch (error) {
             console.error('Share page generation failed:', error);
-            const message = error instanceof Error ? error.message : String(error);
+            const message = error.name === 'TimeoutError' ? '等待分享结果超时，请检查链接后重试。'
+                : error.message === 'Failed to fetch' ? '本地服务连接中断，请确认 Prota 正在运行后重试。'
+                : error.message || String(error);
             progress.finish({ error: message,
                 retry: () => this.createSharePage(shareType, null, { ...shareTarget, access, draft, copiedBeforePublish })
             });
@@ -4004,13 +4008,12 @@ class DemoShell {
                     pageId: shareTarget.pageId, version: shareTarget.version, folderId, access });
                 access = draft.access;
                 if (!copiedBeforePublish) copiedBeforePublish = await this.copyTextToClipboard(draft.text);
-                if (!copiedBeforePublish) throw Error('无法复制分享信息，请允许剪贴板访问后重试。');
-                progress.update('分享信息已复制 · 发布完成后生效');
+                progress.update(10, '生成分享文件');
             }
-            if (shareType !== 'static') progress.update('正在生成分享文件');
+            if (shareType !== 'static') progress.update(10, '生成分享文件');
             const response = await fetch('/api/share-folder', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
                 body: JSON.stringify({
                     projectId: shareTarget.projectId,
                     folderId,
@@ -4024,27 +4027,26 @@ class DemoShell {
                     prdOverrides: overrides.prdPaths,
                     prdExplicitPages: shareTarget.prdPath && overrides.prdPaths[shareTarget.pageId] === shareTarget.prdPath ? [shareTarget.pageId] : []
                 }),
-                signal: AbortSignal.timeout(normalizedShareType === 'static' ? 330000 : 30000)
+                signal: AbortSignal.timeout(normalizedShareType === 'static' ? 1200000 : 300000)
             });
             if (!response.ok) {
                 throw new Error(await response.text() || '文件夹分享生成失败');
             }
-            const result = await response.json();
-            if (normalizedShareType === 'static' && result.deployWarning) {
-                throw new Error(`分享文件已生成到本地，但 Vercel 部署失败：${result.deployWarning}`);
-            }
+            const result = await readShareResult(response, progress, normalizedShareType === 'static');
             const rawUrl = result.url || result.path || '';
             const shareUrl = /^https?:\/\//i.test(rawUrl)
                 ? rawUrl
                 : new URL(rawUrl, window.location.href).href;
-            const copied = draft ? copiedBeforePublish : await this.copyTextToClipboard(formatShareText({ url: shareUrl, expiresAt: result.access?.expiresAt, password: access?.password }));
+            const copied = copiedBeforePublish || await this.copyTextToClipboard(draft?.text || formatShareText({ url: shareUrl, expiresAt: result.access?.expiresAt, password: access?.password }));
             progress.finish({ url: passwordShareUrl(shareUrl, access?.password), copied,
                 text: draft?.text || formatShareText({ url: shareUrl, expiresAt: result.access?.expiresAt, password: access?.password }),
                 copy: text => this.copyTextToClipboard(text)
             });
         } catch (error) {
             console.error('Share folder generation failed:', error);
-            const message = error instanceof Error ? error.message : String(error);
+            const message = error.name === 'TimeoutError' ? '等待分享结果超时，请检查链接后重试。'
+                : error.message === 'Failed to fetch' ? '本地服务连接中断，请确认 Prota 正在运行后重试。'
+                : error.message || String(error);
             progress.finish({ error: message,
                 retry: () => this.createShareFolder(folderId, shareType, { ...shareTarget, access, overrides, draft, copiedBeforePublish })
             });
@@ -5611,11 +5613,11 @@ class DemoShell {
             '',
             '### 统一无限画布',
             '新建入口一律创建页面级无限画布，保存 targetDevice: "canvas"、pageMode: "infinite-canvas"；不要因为生成手机/Web 画板而把顶层页面改成 mobile/web。',
-            '只复制产品模板 src/templates/infinite-canvas-document/ 文档入口到当前页面版本目录，先阅读 src/templates/infinite-canvas/README.md。编辑器由产品共享 Runtime 提供，不复制或修改编辑器 JS/CSS；画板放在本版本 boards/{board_id}/，素材放 assets/，布局放在 canvas-data.js。',
-            '在工作区 data/projects.json 中注册一个顶层页面，并同步工作区 portal/shell.js 的元数据快照；内部画板不得注册成顶层页面。',
+            '只复制产品模板 src/templates/infinite-canvas-document/ 文档入口到当前页面版本目录；优先运行 `node <安装目录>/tools/prota-page.mjs init-canvas --project ' + projectId + ' --page {page_id} --name "<页面名>"` 一步完成脚手架和双配置同步，避免手改大型配置文件。协议速查见 src/templates/infinite-canvas/AGENT-SPEC.md（编辑器由产品共享 Runtime 提供，不复制或修改编辑器 JS/CSS；画板放在本版本 boards/{board_id}/，素材放 assets/，布局放在 canvas-data.js）。',
+            '在工作区 data/projects.json 中注册一个顶层页面，并同步工作区 portal/shell.js 的元数据快照（使用 prota-page.mjs 会自动同步）；内部画板不得注册成顶层页面。',
             '根据用户真正的设计对象，独立判断每个画板是手机 H5（适合手机尺寸）、桌面 Web（适合桌面尺寸）还是自定义尺寸/自由内容；可以在同一画布混合多种形式。不要再选择或复制旧的 mobile-frame、web-frame、canvas-frame 作为顶层页面。',
             '根据需求自主决定画板数量和空间关系：单界面需求生成一个画板；明确多个界面按需逐个生成；完整业务流程自主拆分必要界面；不因无限画布而强制多画板。',
-            '生成方式、HTML/CSS/JS、视觉语言与交互完全由 Agent 自主决定，不增加妨碍质量的技术限制。各业务画板都要有 boards/{board_id}/index.html、styles.css、app.js，并自动在 canvas-data.js 关联 src；不交付空白占位或要求用户逐个重试。',
+            '生成方式、HTML/CSS/JS、视觉语言与交互完全由 Agent 自主决定，不增加妨碍质量的技术限制。各业务画板都要有 boards/{board_id}/index.html、styles.css、app.js，实现 window.ProtaBoardState（version: 1, capture, restore）并自动在 canvas-data.js 关联 src；不交付空白占位或要求用户逐个重试。',
             '模板只作用于业务画板，不修改无限画布编辑器外壳；未涉及的内容、稳定节点 ID 与已有版本不能被覆盖。新旧页面并存，历史页面沿用其已有呈现方式。',
             '业务画板必须采用本版本内的相对资源，且在 iframe 中与编辑器样式隔离；完整页面目录需要能在 ZIP / Vercel 静态分享中独立运行，不能依赖模板目录、其它版本或本地 Prota 服务。'
         ];
@@ -5630,7 +5632,9 @@ class DemoShell {
                 '保留不同框架可辨认的布局、组件与交互差异。框架不决定整个画布的类型；手机或自由尺寸画板按需求自主设计。',
                 '依照 .claude/skills/create-new-page/references/web-framework.md 的静态原生 HTML/CSS/JS 交付原则，将必要样式收敛到每个画板自己的文件，不引入运行时对框架包的外部依赖。');
         } else {
-            lines.push('### 视觉方向', '模板为智能选择：不预设设备、样式或框架，Agent 自主发挥；不要读取过去残留的模板选项。');
+            lines.push('### 视觉与交互创作',
+                '用户未指定任何模板或框架：**严禁读取、浏览或套用任何设计系统、模板目录或历史页面风格**。',
+                '请充分发挥你的产品设计、审美构图与前端工程能力，围绕需求量身定制鲜明的视觉语言、细腻排版、丰富真实的中文演示数据与完整交互闭环（筛选/切换/弹窗/表单校验/状态联动/细节微动效），不要退化为千篇一律的极简占位骨架。');
         }
         lines.push('完成后简短说明各画板采用的形式及原因，无需先询问用户。');
         return lines.filter(Boolean).join('\n');
@@ -5669,14 +5673,15 @@ class DemoShell {
         this.renderAgentStatusContextControl();
     }
 
-    setNewPageFramework(frameworkId = 'ant-design-skill', { syncPrompt = true } = {}) {
+    setNewPageFramework(frameworkId = null, { syncPrompt = true } = {}) {
         const selected = this.getNewPageFrameworkOptions().find((item) => item.id === frameworkId)
-            || this.getNewPageFrameworkOptions()[0];
-        this.newPageFrameworkId = selected.id;
-        this.newPageTemplateKind = 'framework';
+            || null;
+        this.newPageFrameworkId = selected?.id || null;
+        this.newPageTemplateKind = selected ? 'framework' : 'auto';
         this.newPageStyleDropdownOpen = false;
         try {
-            window.localStorage.setItem(workspaceStorageKey('readify:pending-framework'), this.newPageFrameworkId);
+            if (this.newPageFrameworkId) window.localStorage.setItem(workspaceStorageKey('readify:pending-framework'), this.newPageFrameworkId);
+            else window.localStorage.removeItem(workspaceStorageKey('readify:pending-framework'));
         } catch {}
         if (syncPrompt) this.syncNewPagePrompt();
         this.renderAgentStatusContextControl();
@@ -5687,7 +5692,12 @@ class DemoShell {
         this.newPageTargetDevice = 'infinite-canvas';
         this.newPageTemplateKind = 'auto';
         this.newPageStyleId = 'default';
+        this.newPageFrameworkId = null;
         this.closeNewPageStyleMenu({ renderControl: false });
+        try {
+            window.localStorage.removeItem(workspaceStorageKey('readify:pending-template'));
+            window.localStorage.removeItem(workspaceStorageKey('readify:pending-framework'));
+        } catch {}
         if (syncPrompt) this.syncNewPagePrompt();
         this.renderAgentStatusContextControl();
     }
@@ -5695,8 +5705,12 @@ class DemoShell {
     setNewPageTemplateAuto({ syncPrompt = true } = {}) {
         this.newPageTemplateKind = 'auto';
         this.newPageStyleId = 'default';
+        this.newPageFrameworkId = null;
         this.closeNewPageStyleMenu({ renderControl: false });
-        try { window.localStorage.removeItem(workspaceStorageKey('readify:pending-template')); } catch {}
+        try {
+            window.localStorage.removeItem(workspaceStorageKey('readify:pending-template'));
+            window.localStorage.removeItem(workspaceStorageKey('readify:pending-framework'));
+        } catch {}
         if (syncPrompt) this.syncNewPagePrompt();
         this.renderAgentStatusContextControl();
     }
@@ -7338,7 +7352,7 @@ class DemoShell {
         }
     }
 
-    async openNewPageAgentFlow({ templateId = 'default', frameworkId = this.newPageFrameworkId, templateKind = null, projectId = this.activeProjectId } = {}) {
+    async openNewPageAgentFlow({ templateId = 'default', frameworkId = null, templateKind = null, projectId = this.activeProjectId } = {}) {
         await this.loadTemplatesData();
         if (projectId) {
             this.activeProjectId = projectId;
@@ -7347,10 +7361,21 @@ class DemoShell {
         this.newPageStyleId = templateId || 'default';
         this.newPageFrameworkId = this.getNewPageFrameworkOptions().some((item) => item.id === frameworkId)
             ? frameworkId
-            : 'ant-design-skill';
+            : null;
         this.newPageTemplateKind = templateKind === 'framework' || templateKind === 'style'
             ? templateKind
             : templateId !== 'default' ? 'style' : 'auto';
+        // Auto means genuinely unstyled. Clear stale selections left by an
+        // earlier template run so they cannot leak into the next task or its
+        // prompt after a refresh.
+        if (this.newPageTemplateKind === 'auto') {
+            this.newPageStyleId = 'default';
+            this.newPageFrameworkId = null;
+            try {
+                window.localStorage.removeItem(workspaceStorageKey('readify:pending-template'));
+                window.localStorage.removeItem(workspaceStorageKey('readify:pending-framework'));
+            } catch {}
+        }
         this.newPageTargetDevice = 'infinite-canvas';
         this.newPageStyleDropdownOpen = false;
         if (!await this.openFreshAgentWorkbench('新增页面')) return;
@@ -13401,7 +13426,7 @@ class DemoShell {
     }
 
     getAgentStorageKey(key) {
-        return /provider|api-key|panel-width/.test(key) ? `readify:agent:${key}` : workspaceStorageKey(`readify:agent:${key}`);
+        return /provider|api-key|panel-width|theme-config/.test(key) ? `readify:agent:${key}` : workspaceStorageKey(`readify:agent:${key}`);
     }
 
     readAgentStorage(key, fallback) {
@@ -14812,6 +14837,12 @@ class DemoShell {
         const isGlobalSession = this.agentSessionScope === 'global' || ctx.globalContext || ctx.pageId === '__global__';
         this.agentWorkbench?.classList.toggle('is-global-session', !!isGlobalSession);
         this.agentWorkbenchToggle?.classList.toggle('is-open', this.agentWorkbenchOpen);
+        if (this.agentSessionDrawerToggle) {
+            const drawerLabel = this.agentSessionDrawerOpen ? '收起历史会话' : '展开历史会话';
+            this.agentSessionDrawerToggle.setAttribute('aria-expanded', String(Boolean(this.agentSessionDrawerOpen)));
+            this.agentSessionDrawerToggle.title = drawerLabel;
+            this.agentSessionDrawerToggle.setAttribute('aria-label', drawerLabel);
+        }
         if (this.agentWorkbenchToggle) {
             this.agentWorkbenchToggle.dataset.state = state;
             this.agentWorkbenchToggle.setAttribute('aria-expanded', String(this.agentWorkbenchOpen));
@@ -15226,8 +15257,8 @@ class DemoShell {
             // Back button
             const isBackSelected = this.agentAutocompleteIndex === 0;
             html += `
-                <button type="button" class="agent-autocomplete-item ${isBackSelected ? 'is-selected' : ''}" data-autocomplete-back="true" style="border-bottom: 1px solid rgba(148, 163, 184, 0.08); margin-bottom: 4px; border-radius: 8px 8px 0 0;">
-                    <span style="color: #64748b; font-weight: 500;">← 返回页面列表</span>
+                <button type="button" class="agent-autocomplete-item agent-autocomplete-item--back ${isBackSelected ? 'is-selected' : ''}" data-autocomplete-back="true">
+                    <span>← 返回页面列表</span>
                     <span class="agent-autocomplete-item__meta">Esc</span>
                 </button>
             `;
@@ -17442,7 +17473,7 @@ class DemoShell {
         }
 
         if (event.type === 'assistant_message') {
-            const suffix = payload.partial ? '<span style="color:#67e8f9;">正在生成…</span>' : '';
+            const suffix = payload.partial ? '<span class="agent-timeline__partial-hint">正在生成…</span>' : '';
             return this.renderAgentTimelineRow({
                 eventId: eid,
                 role: 'Assistant',
@@ -19479,6 +19510,9 @@ class DemoShell {
             return;
         }
         if (activeSkill) {
+            if (!steering && activeSkill.id === 'create-new-page' && this.newPageTemplateKind !== 'auto') {
+                this.setNewPageTemplateAuto({ syncPrompt: false });
+            }
             await this.startAgentRun('skill', {
                 skillId: activeSkill.id,
                 message: finalMessage,
@@ -19583,7 +19617,7 @@ class DemoShell {
                 stageMessage: message,
                 lastError: message
             };
-            this.showToast(message || 'Agent Gateway 不可用或配置无效，请检查 8081 服务与 Provider 配置', true);
+            this.showToast(message || 'Agent Gateway 不可用或配置无效，请检查 Agent 服务与 Provider 配置', true);
             this.renderAgentWorkbench();
         } finally {
             if (this.agentEventStreamAbortController === runController) this.agentEventStreamAbortController = null;

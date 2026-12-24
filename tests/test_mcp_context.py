@@ -95,6 +95,24 @@ class ContextTests(unittest.TestCase):
         self.assertTrue(any(path.endswith('/boards/editor/app.js') for path in paths))
         self.assertFalse(any(path.endswith('/reader/v16/index.html') for path in paths))
 
+    def test_unreferenced_legacy_files_and_js_page_relative_urls_do_not_block_share(self):
+        prefix = 'src/pages/demo/reader/v1/'
+        self.write(prefix + 'index.html', (APP / 'src/templates/infinite-canvas-document/index.html').read_text())
+        self.write(prefix + 'canvas-data.js', 'window.PROTA_CANVAS = ' + json.dumps({
+            'schemaVersion': 1, 'nodes': [{'id': 'legacy', 'type': 'board', 'src': 'boards/legacy/index.html'}],
+            'edges': [],
+        }) + ';')
+        self.write(prefix + 'boards/legacy/index.html', '<script src="resources/app.js"></script>')
+        self.write(prefix + 'boards/legacy/resources/css/images/touch.svg', '<svg/>')
+        self.write(prefix + 'boards/legacy/resources/app.js', "el.style.cursor = 'url(resources/css/images/touch.svg) 32 32, auto';")
+        self.write(prefix + 'boards/legacy/start.html', '<!-- <link href="missing.css"> -->')
+        self.write(prefix + 'boards/legacy/unused.html', '<script src="missing.js"></script>')
+        _, _, manifest = self.prepare()
+        paths = {resource['relativePath'] for resource in manifest['resources'].values()}
+        self.assertTrue(any(path.endswith('/boards/legacy/resources/css/images/touch.svg') for path in paths))
+        self.assertTrue(any(path.endswith('/boards/legacy/start.html') for path in paths))
+        self.assertFalse(any('missing' in path for path in paths))
+
     def test_large_resource_fails_with_size_diagnostic(self):
         from server.mcp_context import MAX_FILE
         file=self.root/'src/pages/demo/reader/v1/oversized.bin'
@@ -236,7 +254,7 @@ class ContextTests(unittest.TestCase):
         failed = False
         uploads = []
         def run(command, **kwargs):
-            if 'build-share-mcp.mjs' in command[1]:
+            if command[-1] == '--version' or 'build-share-mcp.mjs' in command[1]:
                 return original_run(command, **kwargs)
             if command[-1] == '--prota-check':
                 return SimpleNamespace(returncode=0,stdout='',stderr='')

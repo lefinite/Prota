@@ -2,6 +2,12 @@
 <html lang="zh-CN">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>无限画布</title><link rel="stylesheet" href="./styles.css"></head>
 <body>
+<div id="share-tip" class="share-tip floating" role="group" aria-label="交互预览" hidden>
+  <span id="share-tip-text">双击画板即可交互</span>
+  <button id="share-preview" type="button" class="primary" data-icon="play" aria-describedby="share-tip-text">体验原型</button>
+  <button id="share-tip-dismiss" type="button" data-icon="x" aria-label="关闭预览引导"></button>
+  <button id="share-preview-exit" type="button" aria-keyshortcuts="Escape" title="Esc 返回画布" hidden>返回画布</button>
+</div>
 <main id="stage" tabindex="0" aria-label="无限画布工作区">
   <div id="world"></div><div id="guides" aria-hidden="true"></div><div id="marquee" hidden></div>
   <div id="selection-frame" aria-hidden="true" hidden><i data-handle="nw"></i><i data-handle="n"></i><i data-handle="ne"></i><i data-handle="e"></i><i data-handle="se"></i><i data-handle="s"></i><i data-handle="sw"></i><i data-handle="w"></i></div>
@@ -27,7 +33,6 @@
 <div class="right-tools floating" role="group" aria-label="画布视图工具"><nav role="toolbar" aria-orientation="vertical" class="view-tools" aria-label="视图操作"><button data-canvas-author-only hidden id="undo" data-icon="undo-2" data-tip="撤销 · ⌘Z" aria-label="撤销"></button><button data-canvas-author-only hidden id="redo" data-icon="redo-2" data-tip="重做 · ⌘⇧Z" aria-label="重做"></button><span class="divider"></span><button id="fullscreen" data-tip="全屏" aria-label="全屏" data-icon="maximize-2">全屏</button></nav><span class="divider"></span><nav role="toolbar" aria-orientation="vertical" class="zoom-tools" aria-label="画布缩放"><button id="zoom-out" data-icon="zoom-out" data-tip="缩小" aria-label="缩小"></button><button id="zoom-reset" data-tip="缩放比例" title="缩放比例">100%</button><button id="zoom-in" data-icon="zoom-in" data-tip="放大" aria-label="放大"></button><span class="divider"></span><button id="fit" data-icon="scan" data-tip="查看全部" aria-label="查看全部"></button><button data-canvas-author-only hidden id="focus-selection" data-icon="focus" data-tip="聚焦选中" aria-label="聚焦选中"></button></nav></div>
 <div id="command-palette" class="floating" role="dialog" aria-label="命令面板" hidden><div class="command-input-row"><span data-icon="command"></span><input id="command-input" type="text" placeholder="搜索命令：添加画板、对齐、缩放、Agent…" autocomplete="off" spellcheck="false"></div><div id="command-list" role="listbox"></div><div class="command-hint"><span>↑↓ 选择</span><span>↵ 执行</span><span>esc 关闭</span></div></div>
 <div id="interaction-hint" class="interaction-hint" role="status"></div>
-<div id="share-tip" class="share-tip" data-icon="play" hidden>双击画板 · 进入交互预览</div>
 <div id="notice" role="status" hidden><span id="notice-text"></span><span id="notice-actions"></span><button id="notice-dismiss" data-icon="x" aria-label="关闭提示"></button></div>
 <div id="context-menu" class="floating" role="menu" tabindex="-1" hidden></div>
 <input id="image-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>

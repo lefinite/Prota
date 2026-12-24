@@ -2,12 +2,15 @@
 import os
 import mimetypes
 import re
+import threading
 import urllib.parse
 from pathlib import Path
 
 from server.canvas_runtime_package import VIRTUAL_FILES, document_entry, is_canvas, is_shared, runtime_bundle, feature_flags, pin_runtime, safe_file
 
 PATH = re.compile(r'/src/pages/([A-Za-z0-9_-]+)/([A-Za-z0-9_-]+)/(v\d+)/(index\.html|__prota_runtime/([^/]+))')
+_PINNED_RUNTIMES = set()
+_PINNED_LOCK = threading.Lock()
 
 
 def serve(handler, workspace):
@@ -52,7 +55,14 @@ def serve(handler, workspace):
             else:
                 manifest, bundle = runtime_bundle(workspace.APP_ROOT)
                 if name == 'boot.js':
-                    pin_runtime(workspace.workspace_root(), manifest['runtimeHash'], workspace.APP_ROOT)
+                    ws_root = workspace.workspace_root()
+                    pin_key = (str(Path(ws_root).resolve()), manifest['runtimeHash'])
+                    manifest_file = Path(pin_key[0]) / 'data/share-archive/__prota_runtime' / pin_key[1] / 'runtime-manifest.json'
+                    if pin_key not in _PINNED_RUNTIMES or not manifest_file.is_file():
+                        with _PINNED_LOCK:
+                            if pin_key not in _PINNED_RUNTIMES or not manifest_file.is_file():
+                                pin_runtime(ws_root, manifest['runtimeHash'], workspace.APP_ROOT)
+                                _PINNED_RUNTIMES.add(pin_key)
                 content = bundle[name]
             kind = mimetypes.guess_type(name)[0] or 'application/octet-stream'
         handler.send_response(200)

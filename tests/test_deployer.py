@@ -7,6 +7,24 @@ from types import SimpleNamespace
 from server.deployer import VercelDeployer, share_payload
 
 
+class UploadTests(unittest.TestCase):
+    @patch('server.deployer.time.sleep')
+    @patch('server.deployer.run_upload')
+    def test_retry_interrupted_upload_only(self, run, sleep):
+        from server.deployer import upload_release
+        interrupted = SimpleNamespace(returncode=1, stdout='', stderr='Uploading [===============-----] (6.2MB/8.3MB)\nError: This operation was aborted\nTypeError: fetch failed')
+        success = SimpleNamespace(returncode=0, stdout='https://example.com', stderr='')
+        run.side_effect = [interrupted, success]
+        self.assertIs(upload_release(['deploy'], {}, lambda *_: None), success)
+        self.assertEqual(run.call_count, 2)
+        for log in ['403 forbidden', 'Building', '429 rate limit']:
+            failure = SimpleNamespace(returncode=1, stdout='', stderr=log + ' fetch failed')
+            run.side_effect = [failure]
+            self.assertIs(upload_release(['deploy'], {}, lambda *_: None), failure)
+        run.side_effect = [interrupted] * 3
+        self.assertIs(upload_release(['deploy'], {}, lambda *_: None), interrupted)
+
+
 class DirectPublishTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -179,6 +197,22 @@ class DirectPublishTests(unittest.TestCase):
     def test_html_escaped_payload_is_read(self):
         self.share.write_text('<script>window.__READIFY_SHARE__ = {"prdContent":"<\\/script>"};</script>')
         self.assertEqual(share_payload(self.share)['prdContent'],'</script>')
+
+    def test_resolve_node_executable_skips_broken_primary_binary(self):
+        import os
+        from server.deployer import resolve_node_executable
+        broken_dir = self.root / 'broken-bin'
+        healthy_dir = self.root / 'healthy-bin'
+        broken_dir.mkdir()
+        healthy_dir.mkdir()
+        broken = broken_dir / 'node'
+        healthy = healthy_dir / 'node'
+        broken.write_text('#!/bin/sh\nexit 134\n', encoding='utf-8')
+        healthy.write_text('#!/bin/sh\necho v24.23.0\n', encoding='utf-8')
+        broken.chmod(0o755)
+        healthy.chmod(0o755)
+        with patch.dict('os.environ', {'PATH': f'{broken_dir}{os.pathsep}{healthy_dir}'}):
+            self.assertEqual(resolve_node_executable(), str(healthy))
 
 if __name__ == '__main__':
     unittest.main()

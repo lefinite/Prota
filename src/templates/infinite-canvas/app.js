@@ -32,6 +32,7 @@
   catch (error) { startupError = error; prepared = { schemaVersion: 1, revision: 0, nodes: [], viewport: { x: 100, y: 80, zoom: 1 } }; }
   let state = prepared, baseline = clone(initialDocument), selected = /* @__PURE__ */ new Set(), history = [], future = [], dirty = false, saving = false, readOnly = Boolean(startupError), space = false, gesture = null, interacting = null;
   const stage = $("#stage"), world = $("#world"), properties = $("#properties");
+  let shareGuideDismissed = false;
   let agentTextSelection = null;
   let renameOnly = false;
   let propertyEdit = null, propertiesSelection = "", menuInvoker = null, fullscreenFallback = false, imageInsertionPoint = null, imageReplaceTarget = null, groupContext = null, paletteIndex = 0, paletteItems = [], renderFrame = 0, viewAnim = 0;
@@ -44,34 +45,40 @@
   let boardRightGesture = { boardId: null, count: 0, required: 2, lastTime: 0, lastX: 0, lastY: 0 };
   let annotationBoardId = null, annotationFrameEl = null, deferredBoardMenu = null, viewNotifyFrame = 0;
   const boardFrameBindings = new Map();
-  let agentTargets = /* @__PURE__ */ new Set(), preparingTargets = new Set(), pasteTimer = null, pastePromise = null;
+  let agentTargets = /* @__PURE__ */ new Set(), preparingTargets = new Set(), agentProtectedIds = new Set(), pasteTimer = null, pastePromise = null;
   const draftKey = "prota-canvas-draft:" + location.pathname, clipboardKey = "prota-canvas-clipboard";
   let nodeIndex = D.createIndex(state.nodes);
   const effectiveLocked = (n) => C.locked(state.nodes, n, nodeIndex);
-  // Agent targets are mid-rewrite: selecting and viewing stay open, mutating them does not.
-  const agentHeld = (n) => {
-    if ((!agentBusy && !agentPending) || !n) return false;
-    const targets = new Set([...agentTargets, ...preparingTargets]);
-    let item = n;
-    const seen = /* @__PURE__ */ new Set();
-    while (item && !seen.has(item.id)) {
-      if (targets.has(item.id)) return true;
-      seen.add(item.id);
-      item = state.nodes.find((p) => p.id === item.parentId);
-    }
-    // A container cannot move/delete an Agent-owned descendant. Siblings of
-    // that descendant remain independently editable.
-    return [...targets].some(id => {
-      let target = state.nodes.find(node => node.id === id);
-      const visited = new Set();
-      while (target && !visited.has(target.id)) {
-        if (target.parentId === n.id) return true;
-        visited.add(target.id);
-        target = state.nodes.find(node => node.id === target.parentId);
+  function rebuildAgentProtectedIds() {
+    agentProtectedIds = new Set();
+    if (!agentBusy && !agentPending) return;
+    const stack = [...agentTargets, ...preparingTargets];
+    for (const id of stack) {
+      let item = nodeIndex.byId.get(id);
+      const seenUp = new Set();
+      while (item && !seenUp.has(item.id)) {
+        agentProtectedIds.add(item.id);
+        seenUp.add(item.id);
+        item = item.parentId ? nodeIndex.byId.get(item.parentId) : null;
       }
-      return false;
-    });
-  };
+    }
+    const queue = [...agentTargets, ...preparingTargets];
+    for (let i = 0; i < queue.length; i++) {
+      const id = queue[i];
+      if (!agentProtectedIds.has(id)) agentProtectedIds.add(id);
+      const children = nodeIndex.children.get(id);
+      if (children) {
+        for (const child of children) {
+          if (!agentProtectedIds.has(child.id)) {
+            agentProtectedIds.add(child.id);
+            queue.push(child.id);
+          }
+        }
+      }
+    }
+  }
+  // Agent targets are mid-rewrite: selecting and viewing stay open, mutating them does not.
+  const agentHeld = (n) => Boolean((agentBusy || agentPending) && n && agentProtectedIds.has(n.id));
   const selectedRoots = () => C.roots(state.nodes, selected);
   const movable = () => {
     const roots = selectedRoots().filter((n) => !effectiveLocked(n) && !agentHeld(n));
@@ -154,7 +161,24 @@
     try { localStorage.removeItem(key); } catch {}
     try { sessionStorage.removeItem(key); } catch {}
   }
+  let draftPersistTimer = 0;
+  function flushScheduledDraftPersist() {
+    if (!draftPersistTimer) return;
+    clearTimeout(draftPersistTimer);
+    draftPersistTimer = 0;
+    persistDraft({ announce: false });
+  }
+  function scheduleDraftPersist(delay = 120) {
+    if (readOnly || !dirty) return;
+    clearTimeout(draftPersistTimer);
+    draftPersistTimer = setTimeout(() => {
+      draftPersistTimer = 0;
+      persistDraft({ announce: false });
+    }, delay);
+  }
   function persistDraft({ announce = true, requireLocal = false } = {}) {
+    clearTimeout(draftPersistTimer);
+    draftPersistTimer = 0;
     if (readOnly || !dirty) return true;
     let value;
     try {
@@ -211,7 +235,7 @@
     return state.nodes.filter((n) => selected.has(n.id));
   }
   function point(clientX, clientY) {
-    const r = stage.getBoundingClientRect(), v = state.viewport;
+    const r = gesture?.stageRect || stage.getBoundingClientRect(), v = state.viewport;
     return { x: (clientX - r.left - v.x) / v.zoom, y: (clientY - r.top - v.y) / v.zoom };
   }
   const iconPaths = window.ProtaCanvasIcons;
@@ -685,6 +709,7 @@
     document.querySelectorAll(".interacting").forEach((n) => n.classList.remove("interacting"));
     $("#interaction-hint").textContent = "";
     if (previous?.pinnedState) resetPinnedBoard(previous);
+    if (previous) syncShareGuide();
   }
   function renderBoardStateButton(title, node) {
     // The pin stays in the title row, pushed to its right end; visibility
@@ -1081,6 +1106,7 @@
   function renderNow({ panels = true } = {}) {
     if (selected.size && connections?.getSelection()) connections.clear();
     nodeIndex = D.createIndex(state.nodes);
+    rebuildAgentProtectedIds();
     if (annotationBoardId && !state.nodes.some((n) => n.id === annotationBoardId)) exitBoardAnnotation();
     const previous = new Map([...world.querySelectorAll(".node")].map((el) => [el.dataset.id, el]));
     const contextMembers = groupContext ? C.descendants(state.nodes, [groupContext]) : null;
@@ -1185,6 +1211,7 @@
     $("#empty").hidden = state.nodes.length > 0 || readOnly && !startupError;
     $("#undo").disabled = !history.length;
     $("#redo").disabled = !future.length;
+    syncShareGuide();
     if (panels) renderInspector();
     view();
     notify();
@@ -1211,7 +1238,7 @@
   }
   function updatePositions(ids) {
     for (const id of ids) {
-      const n = state.nodes.find((item) => item.id === id), el = nodeEls.get(id);
+      const n = nodeIndex.byId.get(id), el = nodeEls.get(id);
       if (!n || !el) continue;
       Object.assign(el.style, { left: `${n.x}px`, top: `${n.y}px`, width: `${n.width}px`, height: `${n.height}px` });
       if (n.flowShape) renderFlowGeometry(el, n);
@@ -1835,34 +1862,53 @@
     const activeFrame = nodeEls.get(n.id)?.querySelector('iframe');
     if (restoringBoardStates.has(activeFrame) || activeFrame?.dataset.statePending) { notice('画板正在恢复状态，请稍后重试'); return; }
     if (interacting === n.id) return;
-    hideShareTip();
     exitInteraction();
     const el = nodeEls.get(n.id);
     if (!el) return;
     interacting = n.id;
     el.classList.add("interacting");
-    $("#interaction-hint").textContent = el.querySelector("iframe") ? "预览中 · Esc 返回画布" : "画板已激活 · Esc 返回画布";
-    el.querySelector("iframe")?.focus();
+    if (readOnly && activeFrame) {
+      shareGuideDismissed = true;
+      syncShareGuide();
+    } else {
+      $("#interaction-hint").textContent = activeFrame ? "预览中 · Esc 返回画布" : "画板已激活 · Esc 返回画布";
+    }
+    activeFrame?.focus();
     updateSelectionFrame();
     positionSelectionTools();
   }
-  // Share visitors land in read-only mode and cannot discover the double-click
-  // entry on their own; the tip stays until they first enter a board.
-  function showShareTip() {
-    if (!state.nodes.some((n) => n.type === "board" && n.src)) return;
-    const tip = $("#share-tip");
-    tip.classList.remove("hide");
-    tip.hidden = false;
+  function sharePreviewTarget() {
+    const boards = state.nodes.filter(n => n.type === "board" && !n.hidden && nodeEls.get(n.id)?.querySelector("iframe"));
+    return boards.find(n => selected.has(n.id))
+      || (state.initialFocusNodeIds || []).map(id => boards.find(n => n.id === id)).find(Boolean)
+      || boards[0];
   }
-  function hideShareTip() {
-    const tip = $("#share-tip");
-    if (tip.hidden || tip.classList.contains("hide")) return;
-    tip.classList.add("hide");
-    setTimeout(() => {
-      tip.hidden = true;
-      tip.classList.remove("hide");
-    }, 350);
+  function syncShareGuide() {
+    if (!readOnly) return;
+    const active = Boolean(nodeEls.get(interacting)?.querySelector("iframe"));
+    const intro = !active && !shareGuideDismissed && Boolean(sharePreviewTarget());
+    $("#share-tip").hidden = !intro && !active;
+    $("#share-tip-text").hidden = $("#share-preview").hidden = $("#share-tip-dismiss").hidden = !intro;
+    $("#share-preview-exit").hidden = !active;
   }
+  $("#share-tip-dismiss").onclick = () => {
+    shareGuideDismissed = true;
+    syncShareGuide();
+    stage.focus();
+  };
+  $("#share-preview").onclick = () => {
+    const board = sharePreviewTarget();
+    if (!board) return;
+    selected = new Set([board.id]);
+    groupContext = null;
+    render();
+    fit([board], { align: state.focusAlignment || "center" });
+    previewBoard(board);
+  };
+  $("#share-preview-exit").onclick = () => {
+    exitInteraction();
+    stage.focus();
+  };
   function stopViewAnimation() {
     if (viewAnim) {
       cancelAnimationFrame(viewAnim);
@@ -2051,6 +2097,7 @@
     }
     if (gesture) {
       gesture.pointerId = e.pointerId;
+      gesture.stageRect = stage.getBoundingClientRect();
       // Screen anchor kept on every gesture: setSpace can turn a pending
       // move/marquee into a pan and still needs the original press point.
       gesture.px = e.clientX;
@@ -2067,13 +2114,14 @@
     const g = gesture, p = point(e.clientX, e.clientY);
     if (g.kind === "pinch") {
       if (touches.size < 2) return;
-      const [a, b] = [...touches.values()], r = stage.getBoundingClientRect(), z = Math.max(0.05, Math.min(4, g.zoom * Math.hypot(a.x - b.x, a.y - b.y) / Math.max(1, g.distance)));
+      const [a, b] = [...touches.values()], r = g.stageRect || stage.getBoundingClientRect(), z = Math.max(0.05, Math.min(4, g.zoom * Math.hypot(a.x - b.x, a.y - b.y) / Math.max(1, g.distance)));
       state.viewport = { zoom: z, x: (a.x + b.x) / 2 - r.left - g.world.x * z, y: (a.y + b.y) / 2 - r.top - g.world.y * z };
       view();
       return;
     }
     if (g.kind === "draw") {
-      const n = state.nodes.find((n2) => n2.id === g.id);
+      const n = nodeIndex.byId.get(g.id);
+      if (!n) return;
       n.x = Math.min(p.x, g.start.x);
       n.y = Math.min(p.y, g.start.y);
       n.width = Math.max(16, Math.abs(p.x - g.start.x));
@@ -2090,7 +2138,7 @@
       return;
     }
     if (g.kind === "select") {
-      const r = stage.getBoundingClientRect(), box = $("#marquee");
+      const r = g.stageRect || stage.getBoundingClientRect(), box = $("#marquee");
       box.hidden = false;
       Object.assign(box.style, { left: `${Math.min(g.cx, e.clientX) - r.left}px`, top: `${Math.min(g.cy, e.clientY) - r.top}px`, width: `${Math.abs(e.clientX - g.cx)}px`, height: `${Math.abs(e.clientY - g.cy)}px` });
       selected = new Set(g.selected);
@@ -2155,6 +2203,7 @@
           if(state.edges) state.edges.push(...C.duplicateEdges(state.edges, copies.mapping, {x:0,y:0}));
           selected = new Set(copies.selected);
           g.nodes = copies.nodes.map((item) => ({ id: item.id, x: item.x, y: item.y, width: item.width, height: item.height }));
+          g.snapTargets = buildSnapTargets(g.nodes);
           renderNow({ panels: false });
         }
       }
@@ -2164,12 +2213,13 @@
       }
       if (e.altKey) showGuides([]);
       else {
-        const snapped = snap(g.nodes, dx, dy);
+        if (!g.snapTargets) g.snapTargets = buildSnapTargets(g.nodes);
+        const snapped = snap(g.nodes, dx, dy, g.snapTargets);
         dx = snapped.dx;
         dy = snapped.dy;
       }
       for (const old of g.nodes) {
-        const n = state.nodes.find((item) => item.id === old.id);
+        const n = nodeIndex.byId.get(old.id);
         if (!n) continue;
         n.x = Math.round(old.x + dx);
         n.y = Math.round(old.y + dy);
@@ -2183,6 +2233,7 @@
     g.historyLength = history.length;
     g.preFuture = future.slice();
     g.wasDirty = dirty;
+    if (g.kind === "move") g.snapTargets = buildSnapTargets(g.nodes);
     checkpoint();
     g.started = true;
   }
@@ -2460,27 +2511,39 @@
       stage.classList.add("panning");
     }
   }
-  function snap(nodes, dx, dy) {
-    const b = C.bounds(nodes), ids = new Set(nodes.map((n) => n.id)), limit = 6 / state.viewport.zoom;
-    let bestX = limit, bestY = limit, guideX = null, guideY = null, resultX = dx, resultY = dy;
+  function buildSnapTargets(nodes) {
+    const ids = new Set(nodes.map((n) => n.id));
+    const xs = [], ys = [];
     for (const n of state.nodes) {
       if (ids.has(n.id) || n.hidden || n.type === "group") continue;
-      for (const target of [n.x, n.x + n.width / 2, n.x + n.width]) for (const source of [b.x + dx, b.x + dx + b.width / 2, b.x + dx + b.width]) {
-        const d = target - source;
-        if (Math.abs(d) < bestX) {
-          bestX = Math.abs(d);
-          resultX = dx + d;
-          guideX = target;
-        }
-      }
-      for (const target of [n.y, n.y + n.height / 2, n.y + n.height]) for (const source of [b.y + dy, b.y + dy + b.height / 2, b.y + dy + b.height]) {
-        const d = target - source;
-        if (Math.abs(d) < bestY) {
-          bestY = Math.abs(d);
-          resultY = dy + d;
-          guideY = target;
-        }
-      }
+      xs.push(n.x, n.x + n.width / 2, n.x + n.width);
+      ys.push(n.y, n.y + n.height / 2, n.y + n.height);
+    }
+    return { xs, ys };
+  }
+  function snap(nodes, dx, dy, precomputed = null) {
+    const b = C.bounds(nodes), limit = 6 / state.viewport.zoom;
+    const { xs, ys } = precomputed || buildSnapTargets(nodes);
+    const sx0 = b.x + dx, sx1 = sx0 + b.width / 2, sx2 = sx0 + b.width;
+    const sy0 = b.y + dy, sy1 = sy0 + b.height / 2, sy2 = sy0 + b.height;
+    let bestX = limit, bestY = limit, guideX = null, guideY = null, resultX = dx, resultY = dy;
+    for (let i = 0; i < xs.length; i++) {
+      const target = xs[i];
+      let d = target - sx0;
+      if (Math.abs(d) < bestX) { bestX = Math.abs(d); resultX = dx + d; guideX = target; }
+      d = target - sx1;
+      if (Math.abs(d) < bestX) { bestX = Math.abs(d); resultX = dx + d; guideX = target; }
+      d = target - sx2;
+      if (Math.abs(d) < bestX) { bestX = Math.abs(d); resultX = dx + d; guideX = target; }
+    }
+    for (let i = 0; i < ys.length; i++) {
+      const target = ys[i];
+      let d = target - sy0;
+      if (Math.abs(d) < bestY) { bestY = Math.abs(d); resultY = dy + d; guideY = target; }
+      d = target - sy1;
+      if (Math.abs(d) < bestY) { bestY = Math.abs(d); resultY = dy + d; guideY = target; }
+      d = target - sy2;
+      if (Math.abs(d) < bestY) { bestY = Math.abs(d); resultY = dy + d; guideY = target; }
     }
     showGuides([["x", guideX], ["y", guideY]]);
     return { dx: resultX, dy: resultY };
@@ -2722,7 +2785,7 @@
       if (atBottom) el.scrollTop = el.scrollHeight;
       dirty = true;
       status("等待保存…", "busy");
-      persistDraft({ announce: false });
+      scheduleDraftPersist(120);
       clearTimeout(autoTimer);
       if (prdPath(node)) queueLinkedSave(editing, node);
       else autoTimer = setTimeout(() => save({ preserveEditing: true }), AUTOSAVE_DELAY);
@@ -2747,6 +2810,7 @@
   }
   function finishText(cancel = false) {
     if (!editing) return;
+    flushScheduledDraftPersist();
     const edit = editing;
     fitSignatures.delete(edit.id);
     const n = state.nodes.find((item) => item.id === edit.id), el = nodeEls.get(edit.id)?.querySelector(".node-content");
@@ -3068,6 +3132,7 @@
   // Explicit saves and outside clicks still finish editing.
   async function save({ preserveEditing = false, keepalive = false } = {}) {
     clearTimeout(autoTimer);
+    flushScheduledDraftPersist();
     if (gesture) {
       autoTimer = setTimeout(() => save({ preserveEditing: true }), AUTOSAVE_DELAY);
       return false;
@@ -3358,7 +3423,8 @@
     agentTargets = new Set(data.active ? data.targetIds || [] : []);
     if (data.active || wasBusy) { agentPending = false; preparingTargets.clear(); }
     agentBusy = Boolean(data.active);
-    for (const [id, el] of nodeEls) el.classList.toggle("agent-target", agentHeld(state.nodes.find(n => n.id === id)));
+    rebuildAgentProtectedIds();
+    for (const [id, el] of nodeEls) el.classList.toggle("agent-target", agentHeld(nodeIndex.byId.get(id)));
     document.body.classList.toggle("agent-working", agentBusy);
     if (agentBusy && !dirty && !saving) status("已保存 · Agent 正在修改");
     else if (wasBusy) {
@@ -4009,7 +4075,6 @@
         document.body.classList.add("readonly");
         render();
         status("只读分享");
-        showShareTip();
       }
       if (data.pageName && !$("#document-name").contains(document.activeElement)) $("#document-name").textContent = data.pageName;
     }
@@ -4163,7 +4228,8 @@
   window.protaCanvas = { shellFormat: window.__protaCanvasRuntimeManifest ? "shared-v1" : "legacy", runtimeHash: window.__protaCanvasRuntimeManifest?.runtimeHash || null, documentSchema: initialDocument.schemaVersion, runtimeVersion: 66, colorControlVersion: 2, previewSyncVersion: 2, importPrd: (payload, x, y) => dropPrd(payload, point(x, y)), syncPrds, connections: { create: (...args) => connections.add(...args), update: (...args) => connections.update(...args), getRoutes: () => clone(connections.getRoutes()), getSelection: () => connections.getSelection() }, focus: (ids) => fit(state.nodes.filter(n => ids.includes(n.id)), {animate: true, align: state.focusAlignment || "center"}), getBoardFrame, getActiveBoard: () => interacting ? getBoardFrame(interacting) : null, getAnnotationState: () => ({ active: Boolean(annotationBoardId), boardId: annotationBoardId ? boardFolderOf(state.nodes.find(n => n.id === annotationBoardId)) : "", nodeId: annotationBoardId || "" }), enterBoardAnnotation, exitBoardAnnotation, getState: () => clone(state), getSelection: () => [...selected], isDirty: () => dirty, save, prepareNavigation, pasteFromClipboard, fit, reloadFromDisk, refreshBoards, agentState, setPreparing(value, targetIds = [...selected]) {
     agentPending = Boolean(value);
     preparingTargets = new Set(value ? targetIds : []);
-    for (const [id, el] of nodeEls) el.classList.toggle("agent-target", agentHeld(state.nodes.find(n => n.id === id)));
+    rebuildAgentProtectedIds();
+    for (const [id, el] of nodeEls) el.classList.toggle("agent-target", agentHeld(nodeIndex.byId.get(id)));
     panelKey = "";
     renderInspector();
   } };

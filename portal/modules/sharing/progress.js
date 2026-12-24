@@ -28,13 +28,12 @@ export function showShareProgress(name, isStatic, { surface } = {}) {
     const label = panel.querySelector('[data-label]');
     const elapsed = panel.querySelector('[data-elapsed]');
     const dismissButton = panel.querySelector('[data-dismiss]');
-    const started = Date.now();
     let finished = false;
-    const tick = () => {
-        const seconds = Math.floor((Date.now() - started) / 1000);
-        elapsed.textContent = seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
-    };
-    const timer = setInterval(tick, 1000);
+    function update(percent, stage) {
+        if (finished) return;
+        label.textContent = stage;
+        elapsed.textContent = percent + '%';
+    }
     let dismissTimer;
     const dismiss = () => { clearTimeout(dismissTimer); panel.close(); removeShareSurface(panel); };
     const scheduleDismiss = (delay = 4000) => {
@@ -57,16 +56,16 @@ export function showShareProgress(name, isStatic, { surface } = {}) {
         if (previousFocus?.isConnected && previousFocus !== document.body) previousFocus.focus({ preventScroll: true });
         else if (panel.contains(document.activeElement)) document.activeElement.blur();
     }
-    tick();
+    update(5, '分享中');
     return {
         // Copying draft text is not completion. Keep the pending line unchanged until publication succeeds.
-        update() {},
+        update,
         finish({ error, url, copied, text, copy, retry } = {}) {
             if (finished) return;
             finished = true;
-            clearInterval(timer);
+            elapsed.textContent = error ? '' : '100%';
             panel.dataset.state = error ? 'error' : 'success';
-            elapsed.hidden = true;
+            elapsed.hidden = Boolean(error);
             status.disabled = false;
             label.textContent = error ? '分享失败' : copied ? '已复制' : '复制链接';
             panel.querySelectorAll('.share-status-symbol').forEach(symbol => { symbol.innerHTML = error ? '' : check; });
@@ -74,9 +73,10 @@ export function showShareProgress(name, isStatic, { surface } = {}) {
             if (error) {
                 const detail = panel.querySelector('.share-flow-error');
                 detail.textContent = error;
+                detail.hidden = false;
                 status.title = '查看失败原因';
                 status.setAttribute('aria-label', '查看失败原因');
-                status.setAttribute('aria-expanded', 'false');
+                status.setAttribute('aria-expanded', 'true');
                 status.onclick = () => { detail.hidden = !detail.hidden; status.setAttribute('aria-expanded', String(!detail.hidden)); };
                 if (retry) {
                     const retryButton = document.createElement('button');
@@ -112,4 +112,37 @@ export function showShareProgress(name, isStatic, { surface } = {}) {
             }
         }
     };
+}
+
+
+export async function readShareResult(response, progress, isStatic) {
+    let result;
+    try {
+        if (response.headers.get('content-type')?.includes('application/x-ndjson')) {
+            const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+            let buffer = '';
+            while (true) {
+                const {value, done} = await reader.read();
+                if (done) break;
+                const lines = (buffer + value).split('\n');
+                buffer = lines.pop();
+                for (const line of lines) {
+                    if (!line.trim()) continue;
+                    const event = JSON.parse(line);
+                    if (event.stage) progress.update(event.percent, event.stage);
+                    else result = event;
+                }
+            }
+            if (buffer.trim()) result = JSON.parse(buffer);
+        } else result = await response.json();
+    } catch (error) {
+        if (error.name === 'TimeoutError') throw error;
+        throw Error('发布结果接收中断，请重试以确认分享状态。');
+    }
+    if (result?.deployWarning) throw Error(result.deployWarning);
+    if ((result?.status && result.status !== 'success') ||
+        (isStatic ? !/^https:\/\//i.test(result?.url) : !(result?.url || result?.path))) {
+        throw Error('未收到有效的分享链接，请重试。');
+    }
+    return result;
 }
