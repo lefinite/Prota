@@ -1,15 +1,24 @@
 (() => {
   "use strict";
   const C = window.CanvasCore, D = window.CanvasDomain;
-  const route = decodeURI(location.pathname).match(/\/src\/pages\/([^/]+)\/([^/]+)\/(v\d+)\//);
+  const canvasRoute = pathname => decodeURI(pathname).match(/\/src\/pages\/([^/]+)\/([^/]+)\/(v\d+)\//);
+  const route = canvasRoute(location.pathname);
+  const routeContext = match => ({ projectId: match[1], pageId: match[2], version: match[3] });
   const local = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname) && Boolean(route);
   const identityScope = route ? { projectId: route[1], pageId: route[2] } : { projectId: "", pageId: location.pathname.replace(/\/v\d+\/.*$/, "") };
   let schemaEnabled = false, boardVersionsEnabled = false, boardVersionBusy = false;
   const boardTitleVersions = new Map();
-  let connections = null;
+  let connections = null, flowQuick = null;
+  let boardStateBusy = false;
+  const restoringBoardStates = new WeakSet();
   const materialize = (document, force = schemaEnabled) => D.load(document, identityScope, { migrate: force || document.schemaVersion === 2 });
   const AUTOSAVE_DELAY = 100;
   const floatingPanels = ["#context-menu", "#property-popover", "#command-palette"];
+  // Track the last input modality: menus opened by pointer must not move keyboard
+  // focus, or the auto-focused first item paints a focus ring that reads as a selection box.
+  let lastInputWasKeyboard = false;
+  window.addEventListener("keydown", () => { lastInputWasKeyboard = true; }, true);
+  window.addEventListener("pointerdown", () => { lastInputWasKeyboard = false; }, true);
   const $ = (s) => document.querySelector(s), clone = (value) => JSON.parse(JSON.stringify(value));
   let startupError = null;
   try {
@@ -23,9 +32,11 @@
   catch (error) { startupError = error; prepared = { schemaVersion: 1, revision: 0, nodes: [], viewport: { x: 100, y: 80, zoom: 1 } }; }
   let state = prepared, baseline = clone(initialDocument), selected = /* @__PURE__ */ new Set(), history = [], future = [], dirty = false, saving = false, readOnly = Boolean(startupError), space = false, gesture = null, interacting = null;
   const stage = $("#stage"), world = $("#world"), properties = $("#properties");
+  let shareGuideDismissed = false;
+  let agentTextSelection = null;
   let renameOnly = false;
   let propertyEdit = null, propertiesSelection = "", menuInvoker = null, fullscreenFallback = false, imageInsertionPoint = null, imageReplaceTarget = null, groupContext = null, paletteIndex = 0, paletteItems = [], renderFrame = 0, viewAnim = 0;
-  let draftRecovery = null, recoveringDraft = false;
+  let draftRecovery = null, recoveringDraft = false, restoredConflictBackup = null, conflictBackupNotice = null;
   let tool = "select", autoTimer, savePromise = null, conflict = false, agentBusy = false, agentPending = false, clipboard = null, editing = null, panelKey = "";
   const nodeEls = /* @__PURE__ */ new Map(), touches = /* @__PURE__ */ new Map(), boardStamps = /* @__PURE__ */ new Map();
   const boardPreviewUrls = new Map();
@@ -34,31 +45,48 @@
   let boardRightGesture = { boardId: null, count: 0, required: 2, lastTime: 0, lastX: 0, lastY: 0 };
   let annotationBoardId = null, annotationFrameEl = null, deferredBoardMenu = null, viewNotifyFrame = 0;
   const boardFrameBindings = new Map();
-  let agentTargets = /* @__PURE__ */ new Set(), pasteTimer = null;
+  let agentTargets = /* @__PURE__ */ new Set(), preparingTargets = new Set(), agentProtectedIds = new Set(), pasteTimer = null, pastePromise = null;
   const draftKey = "prota-canvas-draft:" + location.pathname, clipboardKey = "prota-canvas-clipboard";
   let nodeIndex = D.createIndex(state.nodes);
   const effectiveLocked = (n) => C.locked(state.nodes, n, nodeIndex);
-  // Agent targets are mid-rewrite: selecting and viewing stay open, mutating them does not.
-  const agentHeld = (n) => {
-    if (!agentBusy || !n) return false;
-    let item = n;
-    const seen = /* @__PURE__ */ new Set();
-    while (item && !seen.has(item.id)) {
-      if (agentTargets.has(item.id)) return true;
-      seen.add(item.id);
-      item = state.nodes.find((p) => p.id === item.parentId);
+  function rebuildAgentProtectedIds() {
+    agentProtectedIds = new Set();
+    if (!agentBusy && !agentPending) return;
+    const stack = [...agentTargets, ...preparingTargets];
+    for (const id of stack) {
+      let item = nodeIndex.byId.get(id);
+      const seenUp = new Set();
+      while (item && !seenUp.has(item.id)) {
+        agentProtectedIds.add(item.id);
+        seenUp.add(item.id);
+        item = item.parentId ? nodeIndex.byId.get(item.parentId) : null;
+      }
     }
-    return false;
-  };
+    const queue = [...agentTargets, ...preparingTargets];
+    for (let i = 0; i < queue.length; i++) {
+      const id = queue[i];
+      if (!agentProtectedIds.has(id)) agentProtectedIds.add(id);
+      const children = nodeIndex.children.get(id);
+      if (children) {
+        for (const child of children) {
+          if (!agentProtectedIds.has(child.id)) {
+            agentProtectedIds.add(child.id);
+            queue.push(child.id);
+          }
+        }
+      }
+    }
+  }
+  // Agent targets are mid-rewrite: selecting and viewing stay open, mutating them does not.
+  const agentHeld = (n) => Boolean((agentBusy || agentPending) && n && agentProtectedIds.has(n.id));
   const selectedRoots = () => C.roots(state.nodes, selected);
   const movable = () => {
     const roots = selectedRoots().filter((n) => !effectiveLocked(n) && !agentHeld(n));
     const ids = C.descendants(state.nodes, roots.map((n) => n.id));
     return state.nodes.filter((n) => ids.has(n.id));
   };
-  // While an Agent run is active the canvas stays editable (move/add/restyle);
-  // only deletion is withheld until the run settles.
-  const canEdit = () => !readOnly && !recoveringDraft && !agentPending && !annotationBoardId && !boardVersionBusy;
+  // Agent preparation and execution protect only their captured targets.
+  const canEdit = () => !readOnly && !recoveringDraft && !annotationBoardId && !boardVersionBusy && !boardStateBusy;
 
   // Annotations are stored separately from board source and layout. Agent
   // preparation, target locks and active runs do not block this interaction.
@@ -105,14 +133,15 @@
   }
   const isStorageQuotaError = (error) => error?.name === "QuotaExceededError" || error?.name === "NS_ERROR_DOM_QUOTA_REACHED" || error?.code === 22;
   function readStoredValue(key) {
-    try {
-      const value = localStorage.getItem(key);
-      if (value !== null) return value;
-    } catch {}
-    try {
-      return sessionStorage.getItem(key);
-    } catch {}
-    return null;
+    let persistent = null, session = null;
+    try { persistent = localStorage.getItem(key); } catch {}
+    try { session = sessionStorage.getItem(key); } catch {}
+    if (persistent === null) return session;
+    if (session === null) return persistent;
+    const savedAt = value => {
+      try { return Number(JSON.parse(value)?.savedAt) || 0; } catch { return 0; }
+    };
+    return savedAt(session) >= savedAt(persistent) ? session : persistent;
   }
   function writeStoredValue(key, value) {
     try {
@@ -120,14 +149,7 @@
       try { sessionStorage.removeItem(key); } catch {}
       return { ok: true, mode: "local" };
     } catch {}
-    // Replacing a large draft can fail while the old value still occupies its
-    // quota. The current key is derived data, so free it before one retry.
-    try {
-      localStorage.removeItem(key);
-      localStorage.setItem(key, value);
-      try { sessionStorage.removeItem(key); } catch {}
-      return { ok: true, mode: "local" };
-    } catch {}
+    // Keep the previous durable copy until a replacement succeeds.
     try {
       sessionStorage.setItem(key, value);
       return { ok: true, mode: "session" };
@@ -139,7 +161,24 @@
     try { localStorage.removeItem(key); } catch {}
     try { sessionStorage.removeItem(key); } catch {}
   }
+  let draftPersistTimer = 0;
+  function flushScheduledDraftPersist() {
+    if (!draftPersistTimer) return;
+    clearTimeout(draftPersistTimer);
+    draftPersistTimer = 0;
+    persistDraft({ announce: false });
+  }
+  function scheduleDraftPersist(delay = 120) {
+    if (readOnly || !dirty) return;
+    clearTimeout(draftPersistTimer);
+    draftPersistTimer = setTimeout(() => {
+      draftPersistTimer = 0;
+      persistDraft({ announce: false });
+    }, delay);
+  }
   function persistDraft({ announce = true, requireLocal = false } = {}) {
+    clearTimeout(draftPersistTimer);
+    draftPersistTimer = 0;
     if (readOnly || !dirty) return true;
     let value;
     try {
@@ -156,6 +195,7 @@
     return false;
   }
   async function prepareNavigation() {
+    if (pastePromise) await pastePromise;
     if (draftRecovery) await draftRecovery;
     if (readOnly) return true;
     if ((await finishText()) === false) return false;
@@ -183,10 +223,11 @@
     clearTimeout(autoTimer);
     if (local && !conflict) autoTimer = setTimeout(() => save({ preserveEditing: true }), AUTOSAVE_DELAY);
   }
-  function mutate(fn) {
+  // `coalesce` is for live drags: the caller checkpoints once at the start, then streams updates.
+  function mutate(fn, { coalesce = false } = {}) {
     if (!canEdit()) return;
     exitInteraction();
-    checkpoint();
+    if (!coalesce) checkpoint();
     fn();
     changed();
   }
@@ -194,7 +235,7 @@
     return state.nodes.filter((n) => selected.has(n.id));
   }
   function point(clientX, clientY) {
-    const r = stage.getBoundingClientRect(), v = state.viewport;
+    const r = gesture?.stageRect || stage.getBoundingClientRect(), v = state.viewport;
     return { x: (clientX - r.left - v.x) / v.zoom, y: (clientY - r.top - v.y) / v.zoom };
   }
   const iconPaths = window.ProtaCanvasIcons;
@@ -212,18 +253,25 @@
   }
   for (const el of document.querySelectorAll("[data-icon]")) decorate(el, el.dataset.icon, el.textContent.trim());
   const actions = {
-    agent: { label: "Prota", icon: "sparkles", agent: true, when: (ctx) => !readOnly && !ctx.nodes.some(effectiveLocked), run: () => focusAgent() },
-    "edit-text": { label: "编辑 Markdown", icon: "pen-line", when: (ctx) => ctx.single && ["text", "note"].includes(ctx.single.type) && ctx.editable, run: (ctx) => startText(ctx.single.id) },
-    style: { label: "样式", icon: "sliders-horizontal", when: (ctx) => ctx.single && ["text", "note", "rect", "ellipse"].includes(ctx.single.type) && ctx.editable, run: () => openProperties() },
-    fill: { label: "填充", icon: "paint-bucket", when: (ctx) => ctx.single && ["rect", "ellipse"].includes(ctx.single.type) && ctx.editable, run: () => openProperties("填充") },
-    color: { label: "颜色", icon: "paint-bucket", when: (ctx) => ctx.single?.type === "note" && ctx.editable, run: () => openProperties("便签颜色 #fff1b8") },
+    agent: { label: "Prota", icon: "sparkles", agent: true, when: (ctx) => !readOnly && !ctx.nodes.some(effectiveLocked) && (ctx.nodes.length > 1 || ["board", "image", "text"].includes(ctx.single?.type)), run: () => focusAgent() },
+    "edit-text": { label: "编辑文字", icon: "pen-line", when: (ctx) => ctx.single && ["text", "note", "rect"].includes(ctx.single.type) && ctx.editable, run: (ctx) => startText(ctx.single.id) },
+    "expand-text": { label: "展开编辑", icon: "maximize-2", when: (ctx) => ctx.single?.type === "text" && ctx.editable, run: (ctx) => {
+      startText(ctx.single.id); mountTextTools(); textTools.querySelector('[aria-label="展开 Markdown 编辑器"]').click();
+    } },
+    style: { label: "样式", icon: "sliders-horizontal", when: (ctx) => ctx.single && ["board", "text", "note", "rect", "ellipse"].includes(ctx.single.type) && ctx.editable, run: () => openProperties() },
+    fill: { label: "颜色", icon: "paint-bucket", when: (ctx) => ctx.single && ["rect", "ellipse"].includes(ctx.single.type) && ctx.editable, run: (ctx, rect) => openNodeColor(ctx.single, "color", "颜色", rect) },
+    color: { label: "颜色", icon: "paint-bucket", when: (ctx) => ctx.single?.type === "note" && ctx.editable, run: (ctx, rect) => openNodeColor(ctx.single, "color", "便签颜色", rect) },
     replace: { label: "替换", icon: "replace", when: (ctx) => ctx.single?.type === "image" && ctx.editable, run: (ctx) => {
       imageReplaceTarget = ctx.single.id;
       $("#image-input").click();
     } },
     "fit-image": { label: "适应比例", icon: "crop", when: (ctx) => ctx.single?.type === "image" && ctx.editable, run: (ctx) => fitImageRatio(ctx.single) },
-    preview: { label: "预览", icon: "play", shortcut: "双击", when: (ctx) => ctx.single?.type === "board" && ctx.single.src, run: (ctx) => previewBoard(ctx.single) },
-    annotate: { label: "标注", icon: "pen-line", when: (ctx) => canAnnotateBoard(ctx.single), run: (ctx) => enterBoardAnnotation(ctx.single.id) },
+    preview: { label: "演示", icon: "play", shortcut: "双击", when: (ctx) => ctx.single?.type === "board" && ctx.single.src, run: (ctx) => { fit([ctx.single], { animate: true, align: state.focusAlignment || "center" }); previewBoard(ctx.single); } },
+    "pin-state": { label: (ctx) => ctx.single?.pinnedState ? "更新固定状态" : "固定当前状态", icon: "pin", when: (ctx) => ctx.editable && ctx.single?.type === "board" && ctx.single.src, run: (ctx) => pinBoardState(ctx.single) },
+    "copy-state": { label: "以当前状态复制", icon: "copy", when: (ctx) => ctx.editable && ctx.single?.type === "board" && ctx.single.src, run: (ctx) => pinBoardState(ctx.single, true) },
+    "reset-state": { label: "回到固定状态", icon: "undo-2", when: (ctx) => Boolean(ctx.single?.pinnedState) && ctx.single.type === "board", run: (ctx) => resetPinnedBoard(ctx.single) },
+    "unpin-state": { label: "取消固定", icon: "pin-off", when: (ctx) => ctx.editable && Boolean(ctx.single?.pinnedState), run: (ctx) => mutate(() => { delete ctx.single.pinnedState; }) },
+    annotate: { label: "标注", icon: "pen-line", when: (ctx) => canAnnotateBoard(ctx.single), run: (ctx) => { fit([ctx.single], { animate: true, align: state.focusAlignment || "center" }); enterBoardAnnotation(ctx.single.id); } },
     adjust: { label: "调整", icon: "sliders-horizontal", when: (ctx) => ctx.editable && ctx.single && ctx.single.type !== "board", run: () => openProperties() },
     rename: { label: "重命名", icon: "pencil", shortcut: "F2", when: (ctx) => ctx.editable && ctx.single, run: () => focusName() },
     group: { label: "编组", icon: "group", shortcut: "⌘ G", when: (ctx) => ctx.editable && ctx.roots > 1, run: () => groupSelection() },
@@ -232,6 +280,11 @@
       const r = rect || $("#selection-tools").getBoundingClientRect();
       showMenu(alignmentActions(), r.left, r.bottom + 6);
     } },
+    "align-left": { label: "左对齐", icon: "align-start-vertical", when: (ctx) => ctx.editable && ctx.roots > 1, run: () => align("left") },
+    "align-center-x": { label: "水平居中", icon: "align-center-vertical", when: (ctx) => ctx.editable && ctx.roots > 1, run: () => align("centerX") },
+    "align-right": { label: "右对齐", icon: "align-end-vertical", when: (ctx) => ctx.editable && ctx.roots > 1, run: () => align("right") },
+    "align-top": { label: "顶部对齐", icon: "align-start-horizontal", when: (ctx) => ctx.editable && ctx.roots > 1, run: () => align("top") },
+    "align-center-y": { label: "垂直居中", icon: "align-center-horizontal", when: (ctx) => ctx.editable && ctx.roots > 1, run: () => align("centerY") },
     duplicate: { label: "复制", icon: "copy", shortcut: "⌘ D", when: (ctx) => ctx.editable, run: () => duplicateSelection() },
     "copy-image": { label: "复制到剪贴板", icon: "copy", shortcut: /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ ⇧ C" : "Ctrl Shift C", when: (ctx) => ctx.single?.type === "image", run: (ctx) => copyImageToClipboard(ctx.single) },
     lock: { label: "锁定", icon: "lock", when: (ctx) => ctx.editable, run: () => mutate(() => current().forEach((n) => n.locked = true)) },
@@ -256,7 +309,7 @@
     } },
     "enter-group": { label: "进入分组", icon: "group", when: (ctx) => ctx.single?.type === "group", run: (ctx) => enterGroup(ctx.single) },
     focus: { label: "聚焦选中", icon: "focus", when: (ctx) => ctx.nodes.length > 0, run: () => fit(current(), { animate: true }) },
-    delete: { label: "删除", icon: "trash-2", shortcut: "⌫", danger: true, when: (ctx) => ctx.editable, disabled: () => agentBusy, run: () => removeSelection() }
+    delete: { label: "删除", icon: "trash-2", shortcut: "⌫", danger: true, when: (ctx) => ctx.editable, run: () => removeSelection() }
   };
   function renderNodeTitle(title, node) {
     if (node.type !== "board") { title.textContent = node.name || ""; return; }
@@ -268,6 +321,7 @@
       title.append(name);
     }
     name.textContent = node.name || "";
+    renderBoardStateButton(title, node);
     let button = title.querySelector(".board-version");
     if (!node.src || (!node.boardRevisionId && !(local && boardVersionsEnabled))) { button?.remove(); return; }
     if (!button) {
@@ -281,6 +335,7 @@
         e.stopPropagation();
         const currentNode = state.nodes.find(n => n.id === node.id);
         if (!currentNode || !canEdit() || effectiveLocked(currentNode) || agentHeld(currentNode)) return;
+        $('#notice').hidden = true;
         if (!$("#context-menu").hidden && $("#context-menu").dataset.boardVersions === node.id) {
           setFloatingPanel("#context-menu", false);
           return;
@@ -470,7 +525,7 @@
     if (!def || !def.when(ctx)) return null;
     return { id, label: typeof def.label === "function" ? def.label(ctx) : def.label, icon: def.icon, shortcut: def.shortcut, agent: def.agent, danger: def.danger, disabled: def.disabled?.() || false, run: (event, rect) => def.run(ctx, rect) };
   }
-  function contextActions() {
+  function contextActions(options = {}) {
     const ctx = actionContext();
     if (!ctx.nodes.length) return { primary: [], more: [] };
     const primary = [], more = [];
@@ -485,44 +540,69 @@
       return { primary, more };
     }
     if (ctx.single?.type === "board" && !ctx.single.src) {
-      push(primary, "agent");
+      push(primary, "style");
+      push(primary, "front");
+      push(primary, "back");
+      push(primary, "focus");
       push(primary, "duplicate");
     } else if (ctx.single?.type === "board") {
-      push(primary, "agent");
+      push(primary, "style");
       push(primary, "preview");
       push(primary, "annotate");
+      push(primary, "front");
+      push(primary, "back");
+      push(primary, "focus");
       push(primary, "duplicate");
     } else if (ctx.single && ["text", "note"].includes(ctx.single.type)) {
-      push(primary, "edit-text");
       push(primary, ctx.single.type === "note" ? "color" : "style");
-      push(primary, "agent");
+      push(primary, "front");
+      push(primary, "back");
+      push(primary, "focus");
       push(primary, "duplicate");
     } else if (ctx.single && ["rect", "ellipse"].includes(ctx.single.type)) {
       push(primary, "fill");
       push(primary, "style");
-      push(primary, "agent");
+      push(primary, "front");
+      push(primary, "back");
+      push(primary, "focus");
       push(primary, "duplicate");
     } else if (ctx.single?.type === "image") {
       push(primary, "replace");
       push(primary, "copy-image");
-      push(primary, "agent");
+      push(primary, "front");
+      push(primary, "back");
+      push(primary, "focus");
       push(primary, "duplicate");
     } else if (ctx.single?.type === "group") {
       push(primary, "rename");
       push(primary, "ungroup");
-      push(primary, "agent");
+      push(primary, "front");
+      push(primary, "back");
+      push(primary, "focus");
       push(primary, "duplicate");
     } else if (ctx.roots > 1) {
       push(primary, "group");
-      push(primary, "align");
-      push(primary, "agent");
+      if (options.toolbar) {
+        push(primary, "align-left");
+        push(primary, "align-center-x");
+        push(primary, "align-right");
+        push(primary, "align-top");
+        push(primary, "align-center-y");
+        primary.push({ id: "align-more", label: "更多对齐", icon: "align-horizontal-distribute-center", chevron: true, run: (_, rect) => {
+          const r = rect || $("#selection-tools").getBoundingClientRect();
+          showMenu(alignmentActions().filter((a) => !["left", "centerX", "right", "top", "centerY"].includes(a.id)), r.left, r.bottom + 6, $(`#selection-tools [data-action="align-more"]`), { keepSelectionTools: true });
+        } });
+      } else push(primary, "align");
       push(primary, "duplicate");
     } else {
-      push(primary, "agent");
       push(primary, "adjust");
+      push(primary, "front");
+      push(primary, "back");
+      push(primary, "focus");
       push(primary, "duplicate");
     }
-    for (const id of ["rename", "enter-group", "preview", "fit-image", "front", "back", "detach", "select-parent", "focus", "lock", "delete"]) {
+    push(primary, "agent");
+    for (const id of ["expand-text", "pin-state", "copy-state", "reset-state", "unpin-state", "rename", "enter-group", "preview", "fit-image", "front", "back", "detach", "select-parent", "focus", "lock", "delete"]) {
       const action = resolveAction(id);
       if (action && !primary.some((p) => p.id === id)) more.push(action);
     }
@@ -531,7 +611,7 @@
   function runAction(id, event, rect) {
     const action = resolveAction(id);
     if (!action || action.disabled) {
-      notice(current().some(effectiveLocked) ? "对象已锁定，请先解锁。" : agentBusy ? "Agent 正在处理，结束后才能删除对象。" : "请先选择适用的对象。");
+      notice(current().some(effectiveLocked) ? "对象已锁定，请先解锁。" : current().some(agentHeld) ? "Agent 正在处理此对象，请先操作其他对象。" : "请先选择适用的对象。");
       return false;
     }
     setFloatingPanel("#context-menu", false);
@@ -540,12 +620,34 @@
   }
   function actionButton(action, menu = false) {
     const button = document.createElement("button");
-    decorate(button, action.icon, action.label);
+    decorate(button, action.icon, menu ? action.label : "");
+    button.setAttribute("aria-label", action.label);
+    if (!menu) { button.title = action.label; button.dataset.tip = action.label; }
     button.dataset.action = action.id;
-    if (!menu && action.id === "more") {
+    if (["fill", "color"].includes(action.id)) {
+      button.classList.add("connection-color", "canvas-color-button");
+      button.setAttribute("aria-label", "颜色"); button.setAttribute("aria-haspopup", "dialog"); button.title = "颜色";
+      button.style.setProperty("--line-color", current()[0]?.color || "#ffffff");
+      const swatch = document.createElement("span"); swatch.className = "connection-color-swatch canvas-color-swatch"; swatch.setAttribute("aria-hidden", "true");
+      button.replaceChildren(swatch);
+    }
+    if (!menu && (action.id === "more" || action.id === "align-more")) {
       button.setAttribute("aria-haspopup", "menu");
       button.setAttribute("aria-controls", "context-menu");
       button.setAttribute("aria-expanded", String(!$("#context-menu").hidden && $("#context-menu").hasAttribute("data-selection-tools")));
+    }
+    if (action.chevron && !menu) {
+      const chevron = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      chevron.setAttribute("viewBox", "0 0 24 24");
+      chevron.setAttribute("aria-hidden", "true");
+      chevron.setAttribute("fill", "none");
+      chevron.setAttribute("stroke", "currentColor");
+      chevron.setAttribute("stroke-width", "2");
+      chevron.setAttribute("stroke-linecap", "round");
+      chevron.setAttribute("stroke-linejoin", "round");
+      chevron.classList.add("action-chevron");
+      chevron.innerHTML = '<path d="M6 9l6 6 6-6"/>';
+      button.append(chevron);
     }
     button.disabled = Boolean(action.disabled);
     if (action.agent) button.classList.add("agent");
@@ -559,7 +661,7 @@
     }
     button.onclick = (e) => {
       const rect = button.getBoundingClientRect();
-      if (!menu && action.id === "more" && !$("#context-menu").hidden && $("#context-menu").hasAttribute("data-selection-tools")) {
+      if (!menu && (action.id === "more" || action.id === "align-more") && !$("#context-menu").hidden && $("#context-menu").hasAttribute("data-selection-tools") && menuInvoker === button) {
         setFloatingPanel("#context-menu", false);
         return;
       }
@@ -581,6 +683,8 @@
     stage.style.backgroundPosition = `${v.x}px ${v.y}px`;
     $("#zoom-reset").textContent = `${Math.round(v.zoom * 100)}%`;
     updateSelectionFrame();
+    // Dots first: the selection toolbar is placed around the current dots.
+    flowQuick?.sync();
     positionSelectionTools();
     connections?.schedule();
     positionTextTools();
@@ -593,14 +697,127 @@
     }
   }
   function notify() {
-    if (window.parent !== window) window.parent.postMessage({ type: "prota:canvas-selection", selected: current().map((n) => ({ id: n.id, name: n.name, type: n.type, src: n.src || "", parentId: n.parentId || null, bounds: { x: n.x, y: n.y, width: n.width, height: n.height }, attributes: { prdPath: prdPath(n), text: String(displayText(n)).slice(0, 1e3), color: n.color || "", fontSize: n.fontSize || 20, locked: effectiveLocked(n) } })), dirty, runtimeVersion: 33 }, location.origin === "null" ? "*" : location.origin);
+    const target = agentTextSelection && state.nodes.find(n => n.id === agentTextSelection.id);
+    if (!target || selected.size !== 1 || !selected.has(target.id) || String(displayText(target)) !== agentTextSelection.source) agentTextSelection = null;
+    if (window.parent !== window) window.parent.postMessage({ type: "prota:canvas-selection", selected: current().map((n) => ({ id: n.id, name: n.name, type: n.type, src: n.src || "", parentId: n.parentId || null, ...(agentTextSelection?.id === n.id ? { textSelection: { start: agentTextSelection.start, end: agentTextSelection.end, text: agentTextSelection.source.slice(agentTextSelection.start, agentTextSelection.end).slice(0, 20000) } } : {}), bounds: { x: n.x, y: n.y, width: n.width, height: n.height }, attributes: { flowShape: n.flowShape || null, prdPath: prdPath(n), text: String(displayText(n)).slice(0, 1e3), color: n.color || "", fontSize: n.fontSize || 20, locked: effectiveLocked(n) } })), dirty, runtimeVersion: 66 }, location.origin === "null" ? "*" : location.origin);
   }
   function exitInteraction() {
+    const previous = state.nodes.find(n => n.id === interacting);
     resetBoardRightGesture();
     if (annotationBoardId) exitBoardAnnotation();
     interacting = null;
     document.querySelectorAll(".interacting").forEach((n) => n.classList.remove("interacting"));
     $("#interaction-hint").textContent = "";
+    if (previous?.pinnedState) resetPinnedBoard(previous);
+    if (previous) syncShareGuide();
+  }
+  function renderBoardStateButton(title, node) {
+    // The pin stays in the title row, pushed to its right end; visibility
+    // itself stays CSS-driven (only the activated board shows it).
+    let button = title.querySelector('.board-state-pin');
+    const allowed = canEdit() && !effectiveLocked(node) && !agentHeld(node);
+    if (!node.src || !allowed) { button?.remove(); return; }
+    if (!button) {
+      button = document.createElement('button');
+      button.type = 'button'; button.className = 'board-state-pin';
+      decorate(button, 'pin');
+      for (const type of ['pointerdown', 'dblclick']) button.addEventListener(type, e => e.stopPropagation());
+      button.onclick = e => {
+        e.stopPropagation();
+        const currentNode = state.nodes.find(n => n.id === node.id);
+        if (!currentNode || !canEdit() || effectiveLocked(currentNode) || agentHeld(currentNode)) return;
+        $('#notice').hidden = true;
+        selected = new Set([currentNode.id]); renderInspector(); notify();
+        if (!currentNode.pinnedState) { pinBoardState(currentNode); return; }
+        const rect = button.getBoundingClientRect();
+        showMenu(['pin-state','copy-state','reset-state','unpin-state'].map(resolveAction).filter(Boolean), rect.left, rect.bottom + 4, button);
+      };
+      title.append(button);
+    }
+    button.classList.toggle('is-pinned', Boolean(node.pinnedState));
+    const stateWarning = nodeEls.get(node.id)?.querySelector('iframe')?.dataset.stateWarning;
+    button.title = node.pinnedState ? stateWarning ? `已固定状态 · ${stateWarning}` : '已固定状态' : '固定当前状态';
+    button.setAttribute('aria-label', button.title);
+    button.setAttribute('aria-pressed', String(Boolean(node.pinnedState)));
+    button.setAttribute('aria-haspopup', node.pinnedState ? 'menu' : 'false');
+  }
+  async function pinBoardState(node, duplicate = false) {
+    if (!canEdit() || effectiveLocked(node) || agentHeld(node)) return false;
+    const frame = nodeEls.get(node.id)?.querySelector('iframe');
+    if (!frame || restoringBoardStates.has(frame) || frame.dataset.statePending) { notice('画板正在恢复状态，请稍后重试'); return false; }
+    const src = node.src, version = node.boardVersionId, sourceDocument = frame.contentDocument;
+    boardStateBusy = true;
+    try {
+      const pinnedState = await window.CanvasBoardState.capture(frame, boardPreviewUrls.get(node.id) || src);
+      D.validate({...state, nodes: state.nodes.map(n => n === node ? {...n, pinnedState} : n)});
+      if (!state.nodes.includes(node) || node.src !== src || node.boardVersionId !== version || frame.contentDocument !== sourceDocument || readOnly || agentHeld(node)) throw Error('画板已变化，请重新固定');
+      boardStateBusy = false;
+      if (duplicate) {
+        mutate(() => {
+          const row = state.nodes.filter(n => n.parentId === node.parentId && n.y < node.y + node.height && n.y + n.height > node.y);
+          const offset = Math.max(node.x + node.width + 64, ...row.map(n => n.x + n.width + 64)) - node.x;
+          const copied = C.duplicate(state.nodes, new Set([node.id]), offset);
+          for (const child of copied.nodes) child.y -= offset;
+          copied.nodes.find(n => n.id === copied.selected[0]).pinnedState = pinnedState;
+          state.nodes.push(...copied.nodes);
+          if (state.edges) state.edges.push(...C.duplicateEdges(state.edges, copied.mapping, {x:offset,y:0}));
+          selected = new Set(copied.selected);
+        });
+      } else {
+        checkpoint(); node.pinnedState = pinnedState;
+        exitInteraction(); changed();
+      }
+      const saved = await save();
+      if (saved && !dirty) notice(duplicate ? '已复制并固定状态' : '已固定当前状态');
+      return true;
+    } catch (error) {
+      notice(error.message || '状态固定失败，请重试', [{label:'适配状态保存', run: () => {
+        selected = new Set([node.id]); render(); notify(); focusAgent(true);
+      }}]);
+      return false;
+    } finally { boardStateBusy = false; render(); }
+  }
+  function resetPinnedBoard(node) {
+    if (!node.pinnedState) return;
+    const frame = nodeEls.get(node.id)?.querySelector('iframe');
+    if (!frame || restoringBoardStates.has(frame)) return;
+    try {
+      const url = new URL(window.CanvasBoardState.urlFor(node.pinnedState, boardPreviewUrls.get(node.id) || node.src));
+      // Assigning an unchanged hash URL can be a same-document navigation and
+      // never fire load. A transient query forces a fresh JS realm; restore
+      // removes it with replaceState before applying the saved data.
+      url.searchParams.set('__prota_restore', crypto.randomUUID());
+      nodeEls.get(node.id)?.classList.add('restoring-state');
+      frame.dataset.statePending = 'true';
+      frame.src = url.href;
+    }
+    catch (error) { notice(error.message); }
+  }
+  async function restorePinnedBoard(nodeId, frame) {
+    const node = state.nodes.find(n => n.id === nodeId);
+    if (!node?.pinnedState || interacting === nodeId || restoringBoardStates.has(frame) || !frame.isConnected || nodeEls.get(nodeId)?.querySelector('iframe') !== frame) return;
+    restoringBoardStates.add(frame);
+    nodeEls.get(nodeId)?.classList.add('restoring-state');
+    try {
+      const result = await window.CanvasBoardState.restore(frame, node.pinnedState, boardPreviewUrls.get(nodeId) || node.src);
+      delete frame.dataset.stateError;
+      if (result?.skippedControls) frame.dataset.stateWarning = '页面已更新，部分旧控件已跳过，可重新固定';
+      else delete frame.dataset.stateWarning;
+    } catch (error) {
+      frame.dataset.stateError = 'true';
+      // Automatic refresh must not interrupt unrelated canvas work. Keep the
+      // pin intact and attach diagnostics to this board's existing control.
+      frame.dataset.stateWarning = error.message || '固定状态未完整恢复，可重新固定';
+    } finally {
+      restoringBoardStates.delete(frame);
+      delete frame.dataset.statePending;
+      if (nodeEls.get(nodeId)?.querySelector('iframe') === frame) {
+        nodeEls.get(nodeId)?.classList.remove('restoring-state');
+        const title = nodeEls.get(nodeId)?.querySelector('.node-title');
+        if (title) renderBoardStateButton(title, node);
+      }
+      connections?.schedule();
+    }
   }
   function boardFolderOf(node) {
     const match = /^boards\/([a-zA-Z0-9_-]+)\/index\.html$/.exec(node?.src || "");
@@ -714,8 +931,7 @@
     if (interacting !== boardId) {
       // First right click activates the board (same as preview double-click);
       // the regular menu still opens after the gesture window expires.
-      interacting = null;
-      document.querySelectorAll(".interacting").forEach((n) => n.classList.remove("interacting"));
+      exitInteraction();
       selected = /* @__PURE__ */ new Set([boardId]);
       groupContext = null;
       render();
@@ -774,10 +990,12 @@
     const options = { capture: true, signal: controller.signal };
     doc.addEventListener("pointerdown", (e) => {
       if (e.button !== 2) resetBoardRightGesture();
+      lastInputWasKeyboard = false;
       setFloatingPanel("#context-menu", false);
     }, options);
     doc.addEventListener("pointermove", (e) => {
       if (e.buttons) resetBoardRightGesture();
+      else flowQuick?.clearHover();
     }, options);
     // Keep native board scrolling, but route pinch / modified-wheel zoom to
     // the canvas camera. Frame events do not bubble into the canvas document.
@@ -832,8 +1050,44 @@
       postAnnotationState(true, { rebind: true });
     }
   }
+  // Insertable flowchart presets come from the shared registry; legacy kinds keep their icons.
+  const flowRegistry = window.CanvasFlowShapes, legacyFlowIcons = { terminator: "flow-terminator", process: "flow-process", decision: "flow-decision", subprocess: "flow-subprocess", connector: "flow-connector" };
+  const flowShapes = Object.fromEntries((flowRegistry?.MENU || []).map(id => [id, { ...flowRegistry.defaults(id), icon: legacyFlowIcons[id] || "flowchart" }]));
+  const colorAlpha = (color, opacity = 1) => opacity === 1 ? color : `color-mix(in srgb, ${color} ${opacity * 100}%, transparent)`;
+  function renderFlowGeometry(el, node) {
+    el.classList.toggle("flowchart", Boolean(node.flowShape));
+    if (!node.flowShape) {
+      delete el.dataset.flowShape;
+      for (const name of ["--flow-stroke", "--flow-stroke-width", "--flow-inset"]) el.style.removeProperty(name);
+      return;
+    }
+    el.dataset.flowShape = node.flowShape;
+    // Stroke and text inset are CSS variables so selection/target outlines can still override them.
+    if (node.strokeColor) el.style.setProperty("--flow-stroke", colorAlpha(node.strokeColor, node.strokeOpacity)); else el.style.removeProperty("--flow-stroke");
+    if (node.strokeWidth) el.style.setProperty("--flow-stroke-width", node.strokeWidth); else el.style.removeProperty("--flow-stroke-width");
+    const inset = flowRegistry?.inset(node.flowShape) || 0;
+    if (inset) el.style.setProperty("--flow-inset", `${inset * 100}%`); else el.style.removeProperty("--flow-inset");
+    let svg = el.querySelector(":scope > .flow-geometry");
+    if (!svg) {
+      svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      svg.classList.add("flow-geometry"); svg.setAttribute("aria-hidden", "true"); el.prepend(svg);
+    }
+    const signature = JSON.stringify([node.flowShape, node.width, node.height, node.color, node.fillOpacity]);
+    if (svg.dataset.geometry === signature) return;
+    svg.dataset.geometry = signature;
+    const w = node.width, h = node.height;
+    svg.setAttribute("viewBox", `0 0 ${w} ${h}`); svg.setAttribute("preserveAspectRatio", "none"); svg.replaceChildren();
+    // The first path is the fillable outline; later paths are decorative strokes only.
+    (flowRegistry?.paths(node.flowShape, w, h) || []).forEach((d, index) => {
+      const path = document.createElementNS(svg.namespaceURI, "path");
+      path.setAttribute("d", d); path.setAttribute("fill", index ? "none" : colorAlpha(node.color || "#ffffff", node.fillOpacity));
+      path.setAttribute("vector-effect", "non-scaling-stroke");
+      if (index) path.setAttribute("pointer-events", "none");
+      svg.append(path);
+    });
+  }
   function nodeContentSignature(n) {
-    return JSON.stringify([n.type, n.type === "board" ? "" : displayText(n), n.prdPath, n.markdownSource, n.src, n.type === "board" ? boardPreviewUrls.get(n.id) || "" : "", n.type === "board" ? boardStamps.get(n.id) || 0 : 0]);
+    return JSON.stringify([n.type, n.markdownDocument, n.flowShape, n.type === "board" ? "" : displayText(n), n.prdPath, n.markdownSource, n.src, n.pinnedState, n.cloneFrom ? baseline.nodes.some(saved => saved.id === n.id) : null, n.type === "board" ? boardPreviewUrls.get(n.id) || "" : "", n.type === "board" ? boardStamps.get(n.id) || 0 : 0]);
   }
   function render(options = {}) {
     if (options.panels === false) {
@@ -852,6 +1106,7 @@
   function renderNow({ panels = true } = {}) {
     if (selected.size && connections?.getSelection()) connections.clear();
     nodeIndex = D.createIndex(state.nodes);
+    rebuildAgentProtectedIds();
     if (annotationBoardId && !state.nodes.some((n) => n.id === annotationBoardId)) exitBoardAnnotation();
     const previous = new Map([...world.querySelectorAll(".node")].map((el) => [el.dataset.id, el]));
     const contextMembers = groupContext ? C.descendants(state.nodes, [groupContext]) : null;
@@ -864,8 +1119,8 @@
       previous.delete(n.id);
       nodeEls.set(n.id, el);
       const connectionLayers = ["connection-container", "connection-top-port", "connection-source", "connection-target"].filter(name => el.classList.contains(name));
-      el.className = `node ${n.type}${selected.has(n.id) ? " selected" : ""}${effectiveLocked(n) ? " locked" : ""}${interacting === n.id ? " interacting" : ""}${n.hidden ? " hidden-node" : ""}${editing?.id === n.id ? " editing" : ""}${agentTargets.has(n.id) ? " agent-target" : ""}${n.id === groupContext ? " context" : ""}${contextMembers && !contextMembers.has(n.id) ? " dimmed" : ""}` + (connectionLayers.length ? " " + connectionLayers.join(" ") : "");
-      Object.assign(el.style, { left: `${n.x}px`, top: `${n.y}px`, width: `${n.width}px`, height: `${n.height}px`, background: n.color || "", fontSize: `${n.fontSize || 20}px`, opacity: n.opacity ?? 1, borderRadius: n.type === "ellipse" ? "50%" : `${n.radius || 0}px`, color: n.textColor || "#30323a", fontWeight: n.fontWeight || 400, textAlign: n.textAlign || "left" });
+      el.className = `node ${n.type}${n.type === "text" ? " plain-text" : ""}${selected.has(n.id) ? " selected" : ""}${effectiveLocked(n) ? " locked" : ""}${interacting === n.id ? " interacting" : ""}${n.hidden ? " hidden-node" : ""}${editing?.id === n.id ? " editing" : ""}${agentHeld(n) ? " agent-target" : ""}${n.id === groupContext ? " context" : ""}${contextMembers && !contextMembers.has(n.id) ? " dimmed" : ""}` + (connectionLayers.length ? " " + connectionLayers.join(" ") : "");
+      Object.assign(el.style, { left: `${n.x}px`, top: `${n.y}px`, width: `${n.width}px`, height: `${n.height}px`, background: n.type !== "text" && n.color ? colorAlpha(n.color, n.fillOpacity) : "", fontSize: `${n.fontSize || 20}px`, opacity: n.opacity ?? 1, borderRadius: n.type === "ellipse" ? "50%" : `${n.radius || 0}px`, color: colorAlpha(n.textColor || "#30323a", n.textOpacity), fontWeight: n.fontWeight || 400, textAlign: n.textAlign || "left", letterSpacing: `${n.letterSpacing || 0}px` });
       const signature = nodeContentSignature(n);
       if (el.dataset.signature !== signature && editing?.id !== n.id) {
         el.dataset.signature = signature;
@@ -879,18 +1134,24 @@
         content.className = "node-content";
         el.append(content);
         if (n.type === "board") {
-          if (/^boards\/[a-zA-Z0-9_-]+\/index\.html$/.test(n.src || "")) {
+          if (n.cloneFrom && !baseline.nodes.some(saved => saved.id === n.id)) {
+            content.textContent = "正在复制…";
+          } else if (/^boards\/[a-zA-Z0-9_-]+\/index\.html$/.test(n.src || "")) {
             const frame = document.createElement("iframe");
             const stamp = boardStamps.get(n.id) || 0;
             frame.src = (boardPreviewUrls.get(n.id) || n.src) + (stamp ? "?canvas=" + stamp : "");
+            if (n.pinnedState) frame.src = window.CanvasBoardState.urlFor(n.pinnedState, boardPreviewUrls.get(n.id) || n.src);
             frame.title = n.name;
-            frame.loading = "lazy";
+            // Anchored routes need DOM geometry even when their board is outside the viewport.
+            frame.loading = state.edges?.some(edge => edge.fromInstanceId === n.id && edge.fromAnchor || edge.toInstanceId === n.id && edge.toAnchor) ? "eager" : "lazy";
             frame.setAttribute("sandbox", "allow-scripts allow-forms allow-same-origin");
             content.append(frame);
             el.classList.add("loading");
             frame.addEventListener("load", () => {
               el.classList.remove("loading");
               attachBoardFrameEvents(n.id, frame);
+              restorePinnedBoard(n.id, frame);
+              connections?.schedule();
             });
           } else {
             const placeholder2 = document.createElement("div");
@@ -918,12 +1179,19 @@
           }
         } else if (n.type === "text") {
           content.append(window.CanvasMarkdown.render(displayText(n), { baseUrl: prdPath(n) }));
+          void window.CanvasMarkdown.mount(content,{onResize:()=>scheduleFit(new Set([n.id]))});
           for (const image of content.querySelectorAll("img")) image.addEventListener("load", () => scheduleFit(new Set([n.id])));
         }
         else content.textContent = n.text || "";
       }
+      renderFlowGeometry(el, n);
       const inner = el.querySelector(".node-content");
-      if (inner && n.padding !== void 0) inner.style.padding = n.padding + "px";
+      if (inner) inner.style.lineHeight = n.lineHeight || "";
+      if (inner) {
+        // Text has one proportional inset; legacy per-import padding is no longer a visual variant.
+        if (n.type === "text" || n.padding === void 0) inner.style.removeProperty("padding");
+        else inner.style.padding = n.padding + "px";
+      }
       const placeholder = el.querySelector(".board-placeholder");
       if (placeholder) placeholder.hidden = state.nodes.some((child) => child.parentId === n.id);
       renderNodeTitle(el.querySelector(".node-title"), n);
@@ -936,22 +1204,49 @@
     });
     // Text renders Markdown, so its intrinsic height is only known once the DOM is in place.
     if (state.nodes.some(textAutoHeight)) scheduleFit();
+    scheduleFlowText();
     world.append($("#selection-frame"));
-    $("#empty").hidden = state.nodes.length > 0;
+    // Author actions start hidden in the HTML and are revealed only after mode is known.
+    document.querySelectorAll("[data-canvas-author-only]").forEach(el => { el.hidden = readOnly; });
+    $("#empty").hidden = state.nodes.length > 0 || readOnly && !startupError;
     $("#undo").disabled = !history.length;
     $("#redo").disabled = !future.length;
+    syncShareGuide();
     if (panels) renderInspector();
     view();
     notify();
   }
+  // Flow labels never cross their outline. After layout, mark nodes whose text exceeds the safe
+  // area: CSS fades the overflow and the tooltip suggests enlarging the shape with its handles.
+  let flowTextFrame = 0;
+  function scheduleFlowText() {
+    if (flowTextFrame || !state.nodes.some(n => n.flowShape)) return;
+    flowTextFrame = requestAnimationFrame(() => {
+      flowTextFrame = 0;
+      const marks = [];
+      for (const n of state.nodes) {
+        const el = n.flowShape ? nodeEls.get(n.id) : null, inner = el?.querySelector(".node-content");
+        if (!inner || el.classList.contains("editing")) continue;
+        marks.push([el, inner.scrollHeight > inner.clientHeight + 1 || inner.scrollWidth > inner.clientWidth + 1]);
+      }
+      // Reads first, then writes: one layout pass however many flow shapes there are.
+      for (const [el, over] of marks) {
+        el.toggleAttribute("data-text-overflow", over);
+        if (over) el.title = "文字超出图形，拖动手柄可扩大"; else el.removeAttribute("title");
+      }
+    });
+  }
   function updatePositions(ids) {
     for (const id of ids) {
-      const n = state.nodes.find((item) => item.id === id), el = nodeEls.get(id);
+      const n = nodeIndex.byId.get(id), el = nodeEls.get(id);
       if (!n || !el) continue;
       Object.assign(el.style, { left: `${n.x}px`, top: `${n.y}px`, width: `${n.width}px`, height: `${n.height}px` });
+      if (n.flowShape) renderFlowGeometry(el, n);
     }
     updateSelectionFrame();
     connections?.schedule();
+    flowQuick?.sync();
+    scheduleFlowText();
   }
   function updateSelectionFrame() {
     const frame = $("#selection-frame"), roots = selectedRoots().filter((n) => !effectiveLocked(n)), bounds = C.bounds(roots);
@@ -978,8 +1273,17 @@
       count.textContent = `已选 ${nodes.length} 个`;
       box.append(count);
     }
-    const { primary, more } = contextActions();
-    if (innerWidth < 480 && primary.length > 3) more.unshift(...primary.splice(3));
+    const { primary, more } = contextActions({ toolbar: true });
+    for (let index = primary.length - 1; index >= 0; index--) {
+      if (["duplicate", "copy-image", "copy-state"].includes(primary[index].id)) more.unshift(...primary.splice(index, 1));
+    }
+    if (innerWidth < 480) {
+      const agentIndex = primary.findIndex(action => action.agent);
+      const agent = agentIndex >= 0 ? primary.splice(agentIndex, 1)[0] : null;
+      const limit = agent ? 2 : 3;
+      if (primary.length > limit) more.unshift(...primary.splice(limit));
+      if (agent) primary.push(agent);
+    }
     primary.forEach((action) => {
       if (action.agent && box.childElementCount > 0) {
         const divider = document.createElement("span");
@@ -998,6 +1302,7 @@
       } }));
     }
     if (propertiesSelection !== [...selected].join(",")) {
+      closeNodeColor();
       propertyEdit = null;
       setFloatingPanel("#property-popover", false);
       propertiesSelection = [...selected].join(",");
@@ -1007,103 +1312,313 @@
     positionSelectionTools();
   }
   const boardPresets = [["", "自定义"], ["390x844", "iPhone"], ["412x915", "Android"], ["834x1194", "平板"], ["1440x900", "Web"]];
-  const noteSwatches = ["#fff1b8", "#ffd9d2", "#d4ecec", "#dde6ff", "#f0ddff", "#ffffff"];
+  let nodeColorPanel = null, nodeColorCleanup = null;
+  function closeNodeColor() {
+    nodeColorCleanup?.(); nodeColorCleanup = null;
+    if (nodeColorPanel) { nodeColorPanel.hidden = true; nodeColorPanel.replaceChildren(); }
+  }
+  function openNodeColor(node, key, label, anchor) {
+    closeNodeColor();
+    if (!node || !canEdit() || effectiveLocked(node) || agentHeld(node)) return;
+    const rect = anchor || $("#selection-tools").getBoundingClientRect();
+    if (!nodeColorPanel) {
+      nodeColorPanel = document.createElement("div"); nodeColorPanel.id = "node-colors";
+      nodeColorPanel.className = "floating canvas-color-palette"; nodeColorPanel.setAttribute("role", "dialog");
+      document.body.append(nodeColorPanel);
+    }
+    nodeColorPanel.setAttribute("aria-label", label);
+    let started = false;
+    const apply = value => {
+      const target = state.nodes.find(n => n.id === node.id);
+      if (!target || !selected.has(node.id) || !canEdit() || effectiveLocked(target) || agentHeld(target)) { closeNodeColor(); return; }
+      if (target[key] === value) return;
+      if (!started) { checkpoint(); started = true; }
+      target[key] = value; changed();
+      for (const button of nodeColorPanel.querySelectorAll('[data-color]')) button.setAttribute('aria-pressed', String(button.dataset.color === value));
+    };
+    nodeColorPanel.append(C.colorGrid({ label, value: node[key] || (key === "textColor" ? "#424650" : key === "strokeColor" ? "#97a5b8" : "#ffffff"),
+      presets: key === "color" ? ["#fff1b8", "#ffd9d2", "#d4ecec", "#dde6ff", "#f0ddff", "#ffffff", ...C.COLOR_PRESETS.slice(0, 5)] : C.COLOR_PRESETS,
+      onInput: apply, onCommit: value => { apply(value); closeNodeColor(); stage.focus({ preventScroll: true }); } }));
+    nodeColorPanel.hidden = false;
+    nodeColorPanel.style.left = Math.max(8, Math.min(innerWidth - nodeColorPanel.offsetWidth - 8, rect.left)) + "px";
+    nodeColorPanel.style.top = Math.max(8, Math.min(innerHeight - nodeColorPanel.offsetHeight - 8, rect.top - nodeColorPanel.offsetHeight - 8 < 8 ? rect.bottom + 8 : rect.top - nodeColorPanel.offsetHeight - 8)) + "px";
+    const controller = new AbortController(), options = { capture: true, signal: controller.signal };
+    nodeColorCleanup = () => controller.abort();
+    document.addEventListener("pointerdown", e => { if (!e.target.closest('#node-colors')) closeNodeColor(); }, options);
+    document.addEventListener("keydown", e => { if (e.key === "Escape") { e.stopImmediatePropagation(); closeNodeColor(); stage.focus({ preventScroll: true }); } }, options);
+    window.addEventListener("blur", closeNodeColor, { signal: controller.signal });
+    window.addEventListener("resize", closeNodeColor, options);
+    nodeColorPanel.querySelector("button")?.focus({ preventScroll: true });
+  }
+  function inspectorShapeIcon(id) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    const box = flowRegistry.iconBox(id);
+    svg.setAttribute("viewBox", `-3 -3 ${box.width + 6} ${box.height + 6}`); svg.setAttribute("aria-hidden", "true");
+    for (const d of flowRegistry.paths(id, box.width, box.height)) {
+      const path = document.createElementNS(svg.namespaceURI, "path"); path.setAttribute("d", d); svg.append(path);
+    }
+    return svg;
+  }
+  let inspectorDropdown = null;
+  const closeInspectorDropdown = () => { inspectorDropdown?.(); inspectorDropdown = null; };
+  window.addEventListener("resize", closeInspectorDropdown);
+  document.addEventListener("scroll", closeInspectorDropdown, true);
+  document.addEventListener("pointerdown", event => {
+    if (!event.target.closest(".inspector-choice")) closeInspectorDropdown();
+  }, true);
+  function inspectorChoice(label, options, value, onChange, { shapes = false, disabled = false } = {}) {
+    const details = document.createElement("details"); details.className = "inspector-choice";
+    const summary = document.createElement("summary"); summary.setAttribute("aria-label", label); summary.setAttribute("aria-haspopup", "listbox"); summary.setAttribute("aria-expanded", "false");
+    const list = document.createElement("div"); list.className = shapes ? "inspector-options shape-options" : "inspector-options";
+    list.setAttribute("role", "listbox"); list.setAttribute("aria-label", label);
+    list.setAttribute("popover", "manual");
+    const close = () => {
+      details.open = false;
+      if (list.matches(":popover-open")) list.hidePopover();
+      summary.setAttribute("aria-expanded", "false");
+      if (inspectorDropdown === close) inspectorDropdown = null;
+    };
+    const show = () => {
+      if (disabled || !details.isConnected) return;
+      if (inspectorDropdown !== close) closeInspectorDropdown();
+      inspectorDropdown = close; details.open = true;
+      summary.setAttribute("aria-expanded", "true");
+      const anchor = summary.getBoundingClientRect(), margin = 8, gap = 5;
+      const width = Math.min(Math.max(anchor.width, shapes ? 216 : 178), innerWidth - margin * 2);
+      list.style.width = `${width}px`;
+      const below = innerHeight - anchor.bottom - gap - margin, above = anchor.top - gap - margin;
+      const expectedHeight = shapes ? 228 : options.length * 32 + 8;
+      const upward = below < Math.min(228, expectedHeight) && above > below;
+      list.style.maxHeight = `${Math.max(32, Math.min(228, upward ? above : below))}px`;
+      if (!list.matches(":popover-open")) list.showPopover();
+      const height = list.getBoundingClientRect().height;
+      list.style.left = `${Math.max(margin, Math.min(anchor.left, innerWidth - width - margin))}px`;
+      list.style.top = `${Math.max(margin, upward ? anchor.top - gap - height : anchor.bottom + gap)}px`;
+      list.dataset.placement = upward ? "above" : "below";
+    };
+    const update = selected => {
+      summary.replaceChildren();
+      if (shapes) summary.append(inspectorShapeIcon(selected));
+      else { const text = document.createElement("span"); text.textContent = options.find(([id]) => String(id) === String(selected))?.[1] || "自定义"; summary.append(text); }
+      summary.title = options.find(([id]) => String(id) === String(selected))?.[1] || label;
+      const chevron = document.createElementNS("http://www.w3.org/2000/svg", "svg"); chevron.setAttribute("viewBox", "0 0 16 16"); chevron.classList.add("choice-chevron"); chevron.innerHTML = '<path d="m5 6 3 3 3-3"/>'; summary.append(chevron);
+      for (const button of list.children) button.setAttribute("aria-selected", button.dataset.value === String(selected));
+    };
+    for (const [id, text] of options) {
+      const button = document.createElement("button"); button.type = "button"; button.dataset.value = id; button.setAttribute("role", "option"); button.setAttribute("aria-label", text); button.title = text;
+      if (shapes) button.append(inspectorShapeIcon(id)); else button.textContent = text;
+      if (label === "字重") button.style.fontWeight = id;
+      button.onclick = () => { onChange(id); update(id); close(); summary.focus({ preventScroll: true }); };
+      list.append(button);
+    }
+    details.append(summary, list); update(value);
+    summary.setAttribute("aria-disabled", disabled);
+    summary.onclick = event => { event.preventDefault(); if (!disabled) details.open ? close() : show(); };
+    details.addEventListener("toggle", () => {
+      if (details.open && !list.matches(":popover-open")) show();
+      if (!details.open) close();
+    });
+    details.addEventListener("keydown", event => {
+      if (disabled) { event.preventDefault(); return; }
+      if (event.key === "Tab") close();
+      if (event.key === "Escape" && details.open) { event.preventDefault(); event.stopPropagation(); close(); summary.focus(); }
+      if (["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
+        event.preventDefault(); show();
+        const buttons = [...list.children], index = buttons.indexOf(document.activeElement);
+        const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : (index + (["ArrowUp", "ArrowLeft"].includes(event.key) ? buttons.length - 1 : 1)) % buttons.length;
+        buttons[next].focus();
+      }
+    });
+    return details;
+  }
+  function bindInspectorScrub(target, input, applyValue) {
+    target.classList.add("scrub-handle"); target.title = "按住左右拖动调整 · Shift 加速 · Alt 细调";
+    target.addEventListener("pointerdown", event => {
+      if (event.button !== 0 || input.disabled || !canEdit()) return;
+      event.preventDefault(); event.stopPropagation();
+      propertyEdit = null;
+      const origin = Number(input.value), step = Number(input.step) || 1, startX = event.clientX;
+      let lastX = startX, value = origin, started = false;
+      target.setPointerCapture(event.pointerId);
+      const move = e => {
+        if (!started && Math.abs(e.clientX - startX) < 3) return;
+        started = true; document.body.classList.add("inspector-scrubbing");
+        value += (e.clientX - lastX) * step * (e.shiftKey ? 10 : e.altKey ? .1 : 1); lastX = e.clientX;
+        const low = input.min === "" ? -1e6 : Number(input.min), high = input.max === "" ? 1e6 : Number(input.max);
+        value = Math.max(low, Math.min(high, value));
+        input.value = Number(value.toFixed(2)); applyValue();
+      };
+      const finish = (cancel = false) => {
+        target.removeEventListener("pointermove", move); target.removeEventListener("pointerup", up); target.removeEventListener("pointercancel", cancelDrag); target.removeEventListener("lostpointercapture", cancelDrag); document.removeEventListener("keydown", escape, true);
+        if (target.hasPointerCapture(event.pointerId)) target.releasePointerCapture(event.pointerId);
+        document.body.classList.remove("inspector-scrubbing");
+        if (cancel && propertyEdit) { undo(); future = []; }
+        else input.dispatchEvent(new Event("change", { bubbles: true }));
+        propertyEdit = null;
+      };
+      const up = () => finish(), cancelDrag = () => finish(true), escape = e => { if (e.key === "Escape") { e.preventDefault(); e.stopImmediatePropagation(); finish(true); } };
+      target.addEventListener("pointermove", move); target.addEventListener("pointerup", up); target.addEventListener("pointercancel", cancelDrag); target.addEventListener("lostpointercapture", cancelDrag); document.addEventListener("keydown", escape, true);
+    });
+    target.addEventListener("click", event => event.preventDefault());
+  }
   function renderProperties(focusLabel = "") {
     const n = current()[0];
+    closeInspectorDropdown();
     properties.replaceChildren();
     if (!n || current().length !== 1) return;
     $("#property-title").textContent = renameOnly ? "重命名" : n.name || names[n.type];
     $("#property-popover").setAttribute("aria-label", renameOnly ? "重命名" : "对象样式");
-    if (!renameOnly && n.type === "note" && canEdit() && !effectiveLocked(n) && !agentHeld(n)) {
-      const row = document.createElement("div");
-      row.className = "swatch-row";
-      for (const color of noteSwatches) {
-        const swatch = document.createElement("button");
-        swatch.className = "swatch";
-        swatch.style.background = color;
-        swatch.setAttribute("aria-label", "便签颜色 " + color);
-        swatch.setAttribute("aria-pressed", (n.color || "") === color);
-        swatch.onclick = () => mutate(() => {
-          n.color = color;
-        });
-        row.append(swatch);
-      }
-      properties.append(row);
-    }
-    let fields = [["name", "名称", "text"], ["color", "填充", "color"], ["opacity", "不透明度", "number"], ["radius", "圆角", "number"]];
+    let fields = [["name", "名称", "text"], ["color", "颜色", "color"], ["opacity", "不透明度", "number"], ["radius", "圆角", "number"]];
     if (n.type === "group") fields = fields.filter(([key]) => key === "name");
-    if (n.type === "ellipse") fields = fields.filter(([key]) => key !== "radius");
+    if (n.type === "ellipse" || n.flowShape) fields = fields.filter(([key]) => key !== "radius");
+    if (n.flowShape) fields.splice(fields.findIndex(([key]) => key === "color") + 1, 0, ["strokeColor", "描边", "color"], ["strokeWidth", "描边宽度", "number"]);
     if (n.type === "text") fields = fields.filter(([key]) => !["color", "radius"].includes(key));
     if (n.type === "image" || n.type === "board") fields = fields.filter(([key]) => key !== "color" && key !== "radius");
     if (["text", "note", "rect", "ellipse"].includes(n.type)) fields.push(["text", "内容", "textarea"], ["fontSize", "字号", "number"], ["textColor", "文字颜色", "color"]);
     if (prdPath(n)) fields = fields.filter(([key]) => key !== "text");
     if (renameOnly) fields = fields.filter(([key]) => key === "name");
-    if (n.type === "board") {
-      const row = document.createElement("label");
-      row.textContent = "设备预设";
-      const select = document.createElement("select");
-      select.setAttribute("aria-label", "设备预设");
-      for (const [value, label] of boardPresets) {
-        const option = document.createElement("option");
-        option.value = value;
-        option.textContent = label;
-        select.append(option);
-      }
-      select.value = boardPresets.find(([value]) => value === `${n.width}x${n.height}`)?.[0] ?? "";
-      select.disabled = !canEdit() || effectiveLocked(n) || agentHeld(n);
-      select.onchange = () => {
-        const [width, height] = select.value.split("x").map(Number);
-        if (!width) return;
-        mutate(() => {
-          n.width = width;
-          n.height = height;
-        });
-      };
-      row.append(select);
-      properties.append(row);
+    let specialRow = null;
+    if (!renameOnly && (n.type === "board" || n.flowShape && flowRegistry)) {
+      specialRow = document.createElement("div"); specialRow.className = "inspector-special-row";
+      const label = document.createElement("span"); label.textContent = n.type === "board" ? "设备预设" : "形状";
+      const choice = n.type === "board"
+        ? inspectorChoice("设备预设", boardPresets, boardPresets.find(([value]) => value === `${n.width}x${n.height}`)?.[0] ?? "", value => {
+          const [width, height] = value.split("x").map(Number); if (width) { mutate(() => { n.width = width; n.height = height; }); renderProperties(); }
+        }, { disabled: !canEdit() || effectiveLocked(n) || agentHeld(n) })
+        : inspectorChoice("形状", flowRegistry.MENU.filter(id => flowRegistry.has(id)).map(id => [id, flowShapes[id].label]), n.flowShape, value => mutate(() => { n.flowShape = value; }), { shapes: true, disabled: !canEdit() || effectiveLocked(n) || agentHeld(n) });
+      specialRow.append(label, choice);
     }
+    if (!renameOnly && n.type !== "group") fields.splice(1, 0, ["x", "X", "number"], ["y", "Y", "number"], ["width", "W", "number"], ...(["text", "note"].includes(n.type) ? [] : [["height", "H", "number"]]));
+    if (!renameOnly && ["text", "note", "rect", "ellipse"].includes(n.type)) fields.push(["lineHeight", "行高", "number"], ["letterSpacing", "字距", "number"]);
+    for (let index = fields.length - 1; index >= 0; index--) {
+      const [key, label, type] = fields[index];
+      if (type === "color") fields.splice(index + 1, 0, [{ color: "fillOpacity", textColor: "textOpacity", strokeColor: "strokeOpacity" }[key], `${label}不透明度`, "number"]);
+    }
+    const isOpacity = key => ["opacity", "fillOpacity", "textOpacity", "strokeOpacity"].includes(key);
+    const groups = new Map();
+    const groupFor = key => key === "name" ? "对象" : ["x", "y", "width", "height"].includes(key) ? "布局" : ["text", "fontSize", "lineHeight", "letterSpacing"].includes(key) ? "文字" : "外观";
     for (const [key, label, type] of fields) {
-      const row = document.createElement("label");
-      row.textContent = label;
+      const row = document.createElement(type === "color" ? "div" : "label");
+      row.className = `inspector-field field-${key}`;
+      const fieldLabel = document.createElement("span"); fieldLabel.className = "field-label"; fieldLabel.textContent = label; row.append(fieldLabel);
       const input = document.createElement(type === "textarea" ? "textarea" : "input");
       if (type !== "textarea") input.type = type;
-      input.value = n[key] ?? (key === "color" ? "#ffffff" : key === "textColor" ? "#424650" : key === "opacity" ? 1 : key === "radius" ? 0 : "");
+      input.value = n[key] ?? (key === "color" ? "#ffffff" : key === "textColor" ? "#424650" : key === "strokeColor" ? "#97a5b8" : key === "strokeWidth" ? 1.5 : key === "opacity" ? 1 : key === "radius" ? 0 : "");
+      if (type === "number" && n[key] !== undefined) input.value = Number(Number(n[key]).toFixed(2));
+      if (isOpacity(key)) input.value = Math.round((n[key] ?? 1) * 100);
+      if (key === "lineHeight") input.value = n.lineHeight ?? (n.type === "text" ? 1.55 : n.flowShape ? 1.45 : 1.5);
+      if (key === "letterSpacing") input.value = n.letterSpacing ?? 0;
       input.setAttribute("aria-label", label);
       input.disabled = !canEdit() || effectiveLocked(n) || agentHeld(n);
-      if (key === "opacity") {
+      if (isOpacity(key)) {
         input.min = 0;
-        input.max = 1;
-        input.step = 0.1;
+        input.max = 100;
+        input.step = 1;
       }
-      row.append(input);
-      properties.append(row);
+      if (key === "strokeWidth") {
+        input.min = 0.5;
+        input.max = 10;
+        input.step = 0.5;
+      }
+      if (type === "number") {
+        input.step = ["lineHeight", "letterSpacing"].includes(key) ? 0.1 : key === "strokeWidth" ? 0.5 : 1;
+        if (["width", "height", "fontSize"].includes(key)) input.min = key === "fontSize" ? 8 : 1;
+        if (key === "fontSize") input.max = 400;
+        if (key === "radius") { input.min = 0; input.max = 1000; }
+        if (key === "lineHeight") { input.min = .5; input.max = 5; }
+        if (key === "letterSpacing") { input.min = -20; input.max = 100; }
+      }
+      const control = document.createElement("div");
+      control.className = "inspector-control";
+      control.append(input);
+      if (type === "number") {
+        const unit = document.createElement("span"); unit.className = "field-unit";
+        unit.textContent = isOpacity(key) ? "%" : key === "lineHeight" ? "倍" : ["x", "y"].includes(key) ? "" : "px";
+        control.append(unit);
+      }
+      row.append(control);
+      const groupName = groupFor(key);
+      if (!groups.has(groupName)) {
+        const section = document.createElement("section"); section.className = "inspector-section";
+        const heading = document.createElement("h3"); heading.textContent = groupName; section.append(heading);
+        groups.set(groupName, section);
+      }
+      groups.get(groupName).append(row);
       const applyValue = () => {
         let value = input.value;
+        if (type === "color") {
+          const hex = value.trim().replace(/^#/, "");
+          if (!/^(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(hex)) return;
+          value = "#" + (hex.length === 3 ? [...hex].map(char => char + char).join("") : hex).toLowerCase();
+        }
         if (type === "number") {
           if (value.trim() === "") return;
           value = Number(value);
           if (!Number.isFinite(value) || Math.abs(value) > 1e6) return;
           if (key === "fontSize") value = Math.max(8, Math.min(400, value));
-          if (key === "opacity") value = Math.max(0, Math.min(1, value));
+          if (isOpacity(key)) value = Math.max(0, Math.min(100, value)) / 100;
+          if (["width", "height"].includes(key)) value = Math.max(1, value);
+          if (key === "lineHeight") value = Math.max(0.5, Math.min(5, value));
+          if (key === "letterSpacing") value = Math.max(-20, Math.min(100, value));
           if (key === "radius") value = Math.max(0, Math.min(1e3, value));
+          // Matches the document contract (0.5–10) so an out-of-range entry never blocks saving.
+          if (key === "strokeWidth") value = Math.max(0.5, Math.min(10, value));
         }
         if (!canEdit() || effectiveLocked(n) || agentHeld(n) || n[key] === value) return;
         if (!propertyEdit || propertyEdit.node !== n.id || propertyEdit.key !== key) {
           checkpoint();
           propertyEdit = { node: n.id, key };
         }
+        if (["x", "y"].includes(key)) {
+          const delta = value - n[key], ids = C.descendants(state.nodes, [n.id]);
+          for (const child of state.nodes) if (child.id !== n.id && ids.has(child.id)) child[key] += delta;
+        }
         n[key] = value;
+        if (type === "color") control.querySelector(".node-color-button")?.style.setProperty("--line-color", value);
         changed({ panels: false });
       };
       input.addEventListener("input", applyValue);
       input.addEventListener("change", () => {
         applyValue();
+        if (type === "color") input.value = String(n[key] || "#ffffff").replace(/^#/, "").toUpperCase();
+        else if (isOpacity(key)) input.value = Math.round((n[key] ?? 1) * 100);
+        else if (type === "number") input.value = Number(Number(n[key] ?? input.value).toFixed(2));
         propertyEdit = null;
       });
+      if (type === "number") {
+        bindInspectorScrub(fieldLabel, input, applyValue);
+        bindInspectorScrub(control.querySelector(".field-unit"), input, applyValue);
+      }
+      if (type === "color") {
+        const button = document.createElement("button"); button.type = "button"; button.className = "node-color-button canvas-color-button";
+        button.setAttribute("aria-label", label); button.setAttribute("aria-haspopup", "dialog"); button.disabled = input.disabled;
+        button.style.setProperty("--line-color", input.value);
+        const swatch = document.createElement("span"); swatch.className = "canvas-color-swatch"; swatch.setAttribute("aria-hidden", "true"); button.append(swatch);
+        button.onclick = () => openNodeColor(n, key, label, button.getBoundingClientRect());
+        control.classList.add("inspector-color-control");
+        input.type = "text"; input.className = "color-hex-input";
+        input.value = input.value.replace(/^#/, "").toUpperCase();
+        input.setAttribute("aria-label", `${label} HEX`); input.setAttribute("autocomplete", "off"); input.spellcheck = false;
+        input.addEventListener("blur", () => { input.value = String(n[key] || (key === "textColor" ? "#424650" : key === "strokeColor" ? "#97a5b8" : "#ffffff")).replace(/^#/, "").toUpperCase(); });
+        control.prepend(button);
+      }
     }
-    if (!renameOnly && ["text", "note"].includes(n.type) && canEdit() && !effectiveLocked(n) && !agentHeld(n)) {
+    const appearance = groups.get("外观");
+    for (const [key, alphaKey] of [["color", "fillOpacity"], ["textColor", "textOpacity"], ["strokeColor", "strokeOpacity"]]) {
+      const colorControl = appearance?.querySelector(`.field-${key} .inspector-control`);
+      const opacityRow = appearance?.querySelector(`.field-${alphaKey}`);
+      if (colorControl && opacityRow) {
+        const opacityControl = opacityRow.querySelector(".inspector-control");
+        opacityControl.classList.add("inspector-opacity-control");
+        colorControl.append(opacityControl); opacityRow.remove();
+      }
+    }
+    if (specialRow) groups.get("对象")?.append(specialRow);
+    for (const name of ["对象", "布局", "文字", "外观"]) if (groups.has(name)) properties.append(groups.get(name));
+    if (!renameOnly && ["text", "note", "rect", "ellipse"].includes(n.type) && canEdit() && !effectiveLocked(n) && !agentHeld(n)) {
       const section = document.createElement("details");
       section.className = "property-section";
+      section.open = true;
       const summary = document.createElement("summary");
       summary.textContent = "排版";
       section.append(summary);
@@ -1111,6 +1626,7 @@
         const row = document.createElement("label");
         row.textContent = label;
         const select = document.createElement("select");
+        select.setAttribute("aria-label", label);
         for (const [value, text] of options) {
           const option = document.createElement("option");
           option.value = value;
@@ -1121,7 +1637,16 @@
         select.onchange = () => mutate(() => {
           n[key] = key === "fontWeight" ? Number(select.value) : select.value;
         });
-        row.append(select);
+        if (key === "textAlign") {
+          const segments = document.createElement("div"); segments.className = "alignment-segments"; segments.setAttribute("role", "group"); segments.setAttribute("aria-label", "文字对齐");
+          for (const [value, text] of options) {
+            const button = document.createElement("button"); button.type = "button"; button.title = text; button.setAttribute("aria-label", text); button.setAttribute("aria-pressed", (n.textAlign || "left") === value);
+            button.innerHTML = `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M3 5h14M${value === "right" ? 7 : value === "center" ? 5 : 3} 9h10M3 13h14M${value === "right" ? 7 : value === "center" ? 5 : 3} 17h10"/></svg>`;
+            button.onclick = () => { mutate(() => { n.textAlign = value; }); for (const b of segments.children) b.setAttribute("aria-pressed", b === button); };
+            segments.append(button);
+          }
+          row.append(segments);
+        } else row.append(inspectorChoice(label, options, n[key] ?? 400, value => mutate(() => { n[key] = Number(value); })));
         section.append(row);
       }
       properties.append(section);
@@ -1150,6 +1675,7 @@
   }
   function add(kind, at) {
     if (!canEdit()) return;
+    if (kind.startsWith("flow-")) return insertFlowShape(kind.slice(5), at);
     if (kind.startsWith("component-")) return insertComponent(kind, at);
     const p = at || point(stage.getBoundingClientRect().left + stage.clientWidth / 2, stage.getBoundingClientRect().top + stage.clientHeight / 2);
     const type = ["mobile", "web"].includes(kind) ? "board" : kind;
@@ -1171,6 +1697,32 @@
       state.nodes.push(n);
       selected = /* @__PURE__ */ new Set([n.id]);
     });
+    return n;
+  }
+  function insertFlowShape(shape, at) {
+    const preset = flowShapes[shape];
+    if (!preset || !canEdit()) return;
+    finishText(); exitInteraction(); setTool("select");
+    const previous = current().length === 1 ? current()[0] : null;
+    const center = at || point(stage.clientWidth / 2, stage.clientHeight / 2);
+    const type = preset.kind === "text" ? "text" : preset.kind === "ellipse" ? "ellipse" : "rect";
+    const n = { id: uid(), type, ...(preset.kind === "flow" ? { flowShape: shape } : {}), name: preset.label,
+      x: Math.round(!at && previous ? previous.x + previous.width + 80 : center.x - preset.width / 2),
+      y: Math.round(!at && previous ? previous.y + (previous.height - preset.height) / 2 : center.y - preset.height / 2),
+      width: preset.width, height: preset.height, text: type === "text" ? "双击编辑文本" : preset.text,
+      color: type === "text" ? "" : type === "ellipse" ? "#dfe9ff" : "#ffffff", fontSize: type === "text" ? 20 : 16,
+      ...(type === "text" ? {} : { textAlign: "center", textColor: "#344155" }) };
+    if (!at) for (let attempt = 0; attempt <= state.nodes.length; attempt++) {
+      const collision = state.nodes.find(item => !item.hidden && item.type !== "group" && n.x < item.x+item.width+24 && n.x+n.width+24 > item.x && n.y < item.y+item.height+24 && n.y+n.height+24 > item.y);
+      if (!collision) break;
+      n.x = collision.x + collision.width + 80;
+    }
+    // Flow steps remain independent of the selected board so that its outgoing edge is routable.
+    mutate(() => { state.nodes.push(n); selected = new Set([n.id]); });
+    const v = state.viewport, left = n.x*v.zoom+v.x, top = n.y*v.zoom+v.y;
+    const dx = left < 48 ? 48-left : Math.min(0, stage.clientWidth-48-left-n.width*v.zoom);
+    const dy = top < 100 ? 100-top : Math.min(0, stage.clientHeight-120-top-n.height*v.zoom);
+    if (dx || dy) { v.x += dx; v.y += dy; persistView(); }
     return n;
   }
   function insertComponent(kind, at) {
@@ -1218,12 +1770,8 @@
     });
   }
   function removeSelection() {
-    if (agentBusy) {
-      notice("Agent 正在处理，结束后才能删除对象。");
-      return;
-    }
     mutate(() => {
-      const ids = C.descendants(state.nodes, selectedRoots().filter((n) => !effectiveLocked(n)).map((n) => n.id));
+      const ids = C.descendants(state.nodes, selectedRoots().filter((n) => !effectiveLocked(n) && !agentHeld(n)).map((n) => n.id));
       state.nodes = state.nodes.filter((n) => !ids.has(n.id));
       if (state.edges) state.edges = state.edges.filter(e => !ids.has(e.fromInstanceId) && !ids.has(e.toInstanceId));
       selected.clear();
@@ -1311,16 +1859,56 @@
   }
   function previewBoard(n) {
     if (annotationBoardId) return;
+    const activeFrame = nodeEls.get(n.id)?.querySelector('iframe');
+    if (restoringBoardStates.has(activeFrame) || activeFrame?.dataset.statePending) { notice('画板正在恢复状态，请稍后重试'); return; }
+    if (interacting === n.id) return;
     exitInteraction();
     const el = nodeEls.get(n.id);
     if (!el) return;
     interacting = n.id;
     el.classList.add("interacting");
-    $("#interaction-hint").textContent = el.querySelector("iframe") ? "预览中 · Esc 返回画布" : "画板已激活 · Esc 返回画布";
-    el.querySelector("iframe")?.focus();
+    if (readOnly && activeFrame) {
+      shareGuideDismissed = true;
+      syncShareGuide();
+    } else {
+      $("#interaction-hint").textContent = activeFrame ? "预览中 · Esc 返回画布" : "画板已激活 · Esc 返回画布";
+    }
+    activeFrame?.focus();
     updateSelectionFrame();
     positionSelectionTools();
   }
+  function sharePreviewTarget() {
+    const boards = state.nodes.filter(n => n.type === "board" && !n.hidden && nodeEls.get(n.id)?.querySelector("iframe"));
+    return boards.find(n => selected.has(n.id))
+      || (state.initialFocusNodeIds || []).map(id => boards.find(n => n.id === id)).find(Boolean)
+      || boards[0];
+  }
+  function syncShareGuide() {
+    if (!readOnly) return;
+    const active = Boolean(nodeEls.get(interacting)?.querySelector("iframe"));
+    const intro = !active && !shareGuideDismissed && Boolean(sharePreviewTarget());
+    $("#share-tip").hidden = !intro && !active;
+    $("#share-tip-text").hidden = $("#share-preview").hidden = $("#share-tip-dismiss").hidden = !intro;
+    $("#share-preview-exit").hidden = !active;
+  }
+  $("#share-tip-dismiss").onclick = () => {
+    shareGuideDismissed = true;
+    syncShareGuide();
+    stage.focus();
+  };
+  $("#share-preview").onclick = () => {
+    const board = sharePreviewTarget();
+    if (!board) return;
+    selected = new Set([board.id]);
+    groupContext = null;
+    render();
+    fit([board], { align: state.focusAlignment || "center" });
+    previewBoard(board);
+  };
+  $("#share-preview-exit").onclick = () => {
+    exitInteraction();
+    stage.focus();
+  };
   function stopViewAnimation() {
     if (viewAnim) {
       cancelAnimationFrame(viewAnim);
@@ -1342,7 +1930,7 @@
   // Keep the last point on the canvas when the pointer moves to zoom controls.
   let zoomAnchor = null;
   function rememberZoomAnchor(e) {
-    if (e.target.closest("button,.floating,#selection-tools")) return;
+    if (e.target.closest("button,input,textarea,select,.floating,#selection-tools")) return;
     const r = stage.getBoundingClientRect();
     zoomAnchor = { x: e.clientX - r.left, y: e.clientY - r.top };
   }
@@ -1372,8 +1960,17 @@
     if (!nodes.length) return;
     if (!annotationBoardId) exitInteraction();
     const left = Math.min(...nodes.map((n) => n.x)), top = Math.min(...nodes.map((n) => n.y)), right = Math.max(...nodes.map((n) => n.x + n.width)), bottom = Math.max(...nodes.map((n) => n.y + n.height));
-    const z = Math.max(0.05, Math.min(1.5, (stage.clientWidth - 100) / (right - left), (stage.clientHeight - (align === "top" ? 190 : 100)) / (bottom - top)));
-    const target = { x: (stage.clientWidth - (right - left) * z) / 2 - left * z, y: align === "top" ? 100 - top * z : (stage.clientHeight - (bottom - top) * z) / 2 - top * z, zoom: z };
+    // Fit within the workspace between the side rails, including board titles
+    // above and interaction/status hints below the board.
+    const bounds = stage.getBoundingClientRect();
+    const creation = $(".creation-tools").getBoundingClientRect();
+    const rails = [$(".right-tools")].map(el => el.getBoundingClientRect()).filter(r => r.width && r.height);
+    const safeLeft = creation.width && creation.height ? creation.right - bounds.left + 24 : 32;
+    const safeRight = rails.length ? Math.min(...rails.map(r => r.left - bounds.left)) - 24 : stage.clientWidth - 32;
+    const safeTop = align === "top" ? 100 : 56, safeBottom = stage.clientHeight - 56;
+    const width = Math.max(1, safeRight - safeLeft), height = Math.max(1, safeBottom - safeTop);
+    const z = Math.max(0.05, Math.min(1.5, width / (right - left), height / (bottom - top)));
+    const target = { x: safeLeft + (width - (right - left) * z) / 2 - left * z, y: safeTop + (align === "top" ? 0 : (height - (bottom - top) * z) / 2) - top * z, zoom: z };
     if (animate) animateView(target, 200, () => {
       if (!readOnly) persistView();
     });
@@ -1389,16 +1986,29 @@
     const from = redo ? future : history, to = redo ? history : future;
     if (!from.length) return;
     to.push(clone(state));
+    const inspectorSelection = !$("#property-popover").hidden ? [...selected] : [];
     const revision = state.revision;
-    state = from.pop();
+    const restored = from.pop();
+    const protectedIds = new Set(state.nodes.filter(agentHeld).map(node => node.id));
+    const liveNodes = new Map(state.nodes.map(node => [node.id, node]));
+    restored.nodes = restored.nodes.map(node => protectedIds.has(node.id) ? clone(liveNodes.get(node.id)) : node);
+    const restoredIds = new Set(restored.nodes.map(node => node.id));
+    for (const id of protectedIds) if (!restoredIds.has(id)) restored.nodes.push(clone(liveNodes.get(id)));
+    if (state.edges || restored.edges) {
+      const protectedEdge = edge => protectedIds.has(edge.fromInstanceId) || protectedIds.has(edge.toInstanceId);
+      restored.edges = [...(restored.edges || []).filter(edge => !protectedEdge(edge)), ...(state.edges || []).filter(protectedEdge).map(clone)];
+    }
+    state = restored;
     state.revision = revision;
-    selected.clear();
+    selected = new Set(inspectorSelection.filter(id => state.nodes.some(n => n.id === id)));
+    propertyEdit = null;
     groupContext = null;
     changed();
+    if (selected.size === 1 && inspectorSelection.length) openProperties();
   }
   stage.addEventListener("pointerdown", (e) => {
     if (e.target.closest("#canvas-connections") && !space && tool !== "hand" && e.button !== 1) return;
-    if (e.button === 2 || e.target.closest("button,.floating,#selection-tools") || e.target.closest(".interacting") || e.target.isContentEditable) return;
+    if (e.button === 2 || e.target.closest("button,input,textarea,select,.floating,#selection-tools") || e.target.closest(".interacting") || e.target.isContentEditable) return;
     if (e.button === 0 && tool === "select" && !space && !e.target.closest(".node,#selection-frame") && !$("#context-menu").hidden && $("#context-menu").hasAttribute("data-selection-tools")) {
       setFloatingPanel("#context-menu", false);
       stage.focus({ preventScroll: true });
@@ -1445,7 +2055,7 @@
       stage.classList.add("panning");
     } else if (e.button !== 0) return;
     else if (handleEl && canEdit() && selected.size) {
-      const items = movable().map((item) => ({ id: item.id, x: item.x, y: item.y, width: item.width, height: item.height }));
+      const items = movable().map((item) => ({ id: item.id, type: item.type, x: item.x, y: item.y, width: item.width, height: item.height, ...(item.type === "text" ? {fontSize: item.fontSize || 20} : {}) }));
       const base = C.bounds(selectedRoots().filter((item) => !effectiveLocked(item) && !agentHeld(item)));
       if (base && items.length) gesture = { kind: "scale", handle: handleEl.dataset.handle, base, items, start: p };
     } else if (tool !== "select" && canEdit()) {
@@ -1487,6 +2097,11 @@
     }
     if (gesture) {
       gesture.pointerId = e.pointerId;
+      gesture.stageRect = stage.getBoundingClientRect();
+      // Screen anchor kept on every gesture: setSpace can turn a pending
+      // move/marquee into a pan and still needs the original press point.
+      gesture.px = e.clientX;
+      gesture.py = e.clientY;
       positionSelectionTools();
       updateSelectionFrame();
       (n && el?.isConnected ? el : stage).setPointerCapture(e.pointerId);
@@ -1499,13 +2114,14 @@
     const g = gesture, p = point(e.clientX, e.clientY);
     if (g.kind === "pinch") {
       if (touches.size < 2) return;
-      const [a, b] = [...touches.values()], r = stage.getBoundingClientRect(), z = Math.max(0.05, Math.min(4, g.zoom * Math.hypot(a.x - b.x, a.y - b.y) / Math.max(1, g.distance)));
+      const [a, b] = [...touches.values()], r = g.stageRect || stage.getBoundingClientRect(), z = Math.max(0.05, Math.min(4, g.zoom * Math.hypot(a.x - b.x, a.y - b.y) / Math.max(1, g.distance)));
       state.viewport = { zoom: z, x: (a.x + b.x) / 2 - r.left - g.world.x * z, y: (a.y + b.y) / 2 - r.top - g.world.y * z };
       view();
       return;
     }
     if (g.kind === "draw") {
-      const n = state.nodes.find((n2) => n2.id === g.id);
+      const n = nodeIndex.byId.get(g.id);
+      if (!n) return;
       n.x = Math.min(p.x, g.start.x);
       n.y = Math.min(p.y, g.start.y);
       n.width = Math.max(16, Math.abs(p.x - g.start.x));
@@ -1522,11 +2138,11 @@
       return;
     }
     if (g.kind === "select") {
-      const r = stage.getBoundingClientRect(), box = $("#marquee");
+      const r = g.stageRect || stage.getBoundingClientRect(), box = $("#marquee");
       box.hidden = false;
       Object.assign(box.style, { left: `${Math.min(g.cx, e.clientX) - r.left}px`, top: `${Math.min(g.cy, e.clientY) - r.top}px`, width: `${Math.abs(e.clientX - g.cx)}px`, height: `${Math.abs(e.clientY - g.cy)}px` });
       selected = new Set(g.selected);
-      for (const n of state.nodes) if (!n.parentId && !effectiveLocked(n) && !n.hidden && n.x >= Math.min(p.x, g.start.x) && n.x + n.width <= Math.max(p.x, g.start.x) && n.y >= Math.min(p.y, g.start.y) && n.y + n.height <= Math.max(p.y, g.start.y)) selected.add(n.id);
+      for (const n of state.nodes) if (!n.parentId && !n.hidden && n.x >= Math.min(p.x, g.start.x) && n.x + n.width <= Math.max(p.x, g.start.x) && n.y >= Math.min(p.y, g.start.y) && n.y + n.height <= Math.max(p.y, g.start.y)) selected.add(n.id);
       render({ panels: false });
       return;
     }
@@ -1536,20 +2152,44 @@
         if (Math.hypot(dx, dy) * state.viewport.zoom < 3) return;
         beginGesture(g);
       }
-      const transformed = C.resizeSelection(g.base, g.items, g.handle, dx, dy, e.shiftKey);
       const map = new Map(state.nodes.map((n) => [n.id, n]));
-      // Text and note boxes only take the new width; their height answers to the content.
+      // Side handles reflow text. Corners scale its typography and width together.
+      const scaleText = g.handle.length === 2 && g.items.some(item => item.type === "text");
       const autoFit = g.items.map((item) => map.get(item.id)).filter(textAutoHeight);
       const autoFitIds = new Set(autoFit.map((n) => n.id));
       // A handle that only drags vertically has nothing to change on a content-sized box.
       const verticalOnly = !g.handle.includes("e") && !g.handle.includes("w") && autoFit.length === g.items.length;
       if (verticalOnly) return;
-      for (const next of transformed) {
-        if (autoFitIds.has(next.id)) Object.assign(map.get(next.id), { x: next.x, y: next.y, width: next.width });
+      const ids = new Set(g.items.map((item) => item.id));
+      const targets = state.nodes.filter((n) => !ids.has(n.id) && !n.hidden && n.type !== "group");
+      const result = e.altKey ? { nodes: C.resizeSelection(g.base, g.items, g.handle, dx, dy, scaleText || e.shiftKey), guides: [] }
+        : C.snapResize(g.base, g.items, g.handle, dx, dy, targets, { zoom: state.viewport.zoom, keepRatio: scaleText || e.shiftKey, widthOnly: !scaleText && autoFit.length === g.items.length });
+      for (const next of result.nodes) {
+        if (scaleText && map.get(next.id).type === "text") {
+          const initial = g.items.find(item => item.id === next.id);
+          const ratio = Math.max(8 / initial.fontSize, Math.min(400 / initial.fontSize, next.width / initial.width));
+          const node = map.get(next.id);
+          Object.assign(node, {x: g.handle.includes("w") ? next.x + next.width - initial.width * ratio : next.x, y: next.y, width: initial.width * ratio, fontSize: Math.round(initial.fontSize * ratio * 1000) / 1000});
+          nodeEls.get(node.id).style.fontSize = `${node.fontSize}px`;
+        }
+        else if (autoFitIds.has(next.id)) Object.assign(map.get(next.id), { x: next.x, y: next.y, width: next.width });
         else Object.assign(map.get(next.id), next);
       }
       updatePositions(g.items.map((n) => n.id));
-      for (const n of autoFit) fitContentHeight(n);
+      for (const n of autoFit) {
+        fitContentHeight(n);
+        if (scaleText && n.type === "text" && g.handle.includes("n")) {
+          const next = result.nodes.find(item => item.id === n.id);
+          n.y = next.y + next.height - n.height;
+          nodeEls.get(n.id).style.top = `${n.y}px`;
+        }
+      }
+      if (autoFit.length) {
+        updateGroupBounds();
+        updateSelectionFrame();
+      }
+      const actual = C.bounds(g.items.map((item) => map.get(item.id)));
+      showGuides(result.guides.filter(([axis, value]) => Math.abs(value - (axis === "x" ? actual.x + (g.handle.includes("e") ? actual.width : 0) : actual.y + (g.handle.includes("s") ? actual.height : 0))) < 0.001));
       return;
     }
     if (g.kind === "move") {
@@ -1563,6 +2203,7 @@
           if(state.edges) state.edges.push(...C.duplicateEdges(state.edges, copies.mapping, {x:0,y:0}));
           selected = new Set(copies.selected);
           g.nodes = copies.nodes.map((item) => ({ id: item.id, x: item.x, y: item.y, width: item.width, height: item.height }));
+          g.snapTargets = buildSnapTargets(g.nodes);
           renderNow({ panels: false });
         }
       }
@@ -1570,13 +2211,15 @@
         if (Math.abs(dx) > Math.abs(dy)) dy = 0;
         else dx = 0;
       }
-      if (!e.altKey) {
-        const snapped = snap(g.nodes, dx, dy);
+      if (e.altKey) showGuides([]);
+      else {
+        if (!g.snapTargets) g.snapTargets = buildSnapTargets(g.nodes);
+        const snapped = snap(g.nodes, dx, dy, g.snapTargets);
         dx = snapped.dx;
         dy = snapped.dy;
       }
       for (const old of g.nodes) {
-        const n = state.nodes.find((item) => item.id === old.id);
+        const n = nodeIndex.byId.get(old.id);
         if (!n) continue;
         n.x = Math.round(old.x + dx);
         n.y = Math.round(old.y + dy);
@@ -1590,6 +2233,7 @@
     g.historyLength = history.length;
     g.preFuture = future.slice();
     g.wasDirty = dirty;
+    if (g.kind === "move") g.snapTargets = buildSnapTargets(g.nodes);
     checkpoint();
     g.started = true;
   }
@@ -1665,12 +2309,13 @@
     if (gesture?.pointerId === e.pointerId) cancelGesture();
   });
   stage.addEventListener("dblclick", (e) => {
-    if (e.target.closest("#canvas-connections,.connection-handles,.connection-preview")) return;
+    if (e.target.closest("#canvas-connections,.connection-handles,.connection-preview,.flow-quick-dots,.flow-quick-preview")) return;
     const el = e.target.closest(".node"), n = state.nodes.find((n2) => n2.id === el?.dataset.id);
-    if (e.target.closest("button,.floating,#selection-tools,[contenteditable=true]") || e.target.isContentEditable || space || tool !== "select" || e.button !== 0) return;
+    if (e.target.closest("button,input,textarea,select,.floating,#selection-tools,[contenteditable=true]") || e.target.isContentEditable || space || tool !== "select" || e.button !== 0) return;
     if (annotationBoardId) return;
     if (!n) {
-      if (!canEdit()) return;
+      // Rapid clicks on quick-create dots move the dots away; the second click must not add text.
+      if (!canEdit() || flowQuick?.recentlyUsed()) return;
       e.preventDefault();
       const p = point(e.clientX, e.clientY);
       selected.clear();
@@ -1679,7 +2324,7 @@
       return;
     }
     e.preventDefault();
-    if (["text", "note"].includes(n.type) && canEdit() && !effectiveLocked(n) && !agentHeld(n)) {
+    if (["text", "note", "rect"].includes(n.type) && canEdit() && !effectiveLocked(n) && !agentHeld(n)) {
       startText(n.id);
       return;
     }
@@ -1776,9 +2421,10 @@
       return;
     }
     if (mod && e.key.toLowerCase() === "c") {
-      e.preventDefault();
-      if (e.shiftKey) runAction("copy-image");
-      else copySelection();
+      if (e.shiftKey) {
+        e.preventDefault();
+        runAction("copy-image");
+      }
       return;
     }
     if (mod && e.key.toLowerCase() === "v") {
@@ -1812,8 +2458,8 @@
       zoomTo(1);
       return;
     }
-    if (!mod && { v: 1, h: 1, t: 1, r: 1, o: 1, f: 1 }[e.key.toLowerCase()]) {
-      setTool({ v: "select", h: "hand", t: "text", r: "rect", o: "ellipse", f: "board" }[e.key.toLowerCase()]);
+    if (!mod && { v: 1, h: 1, t: 1, f: 1 }[e.key.toLowerCase()]) {
+      setTool({ v: "select", h: "hand", t: "text", f: "board" }[e.key.toLowerCase()]);
       return;
     }
     if (e.key === "F2") {
@@ -1823,8 +2469,7 @@
     }
     if (e.code === "Space") {
       e.preventDefault();
-      space = true;
-      stage.classList.add("space");
+      setSpace(true);
     }
     if (e.key === "Delete" || e.key === "Backspace") {
       e.preventDefault();
@@ -1841,49 +2486,80 @@
     }
   });
   document.addEventListener("keyup", (e) => {
-    if (e.code === "Space") {
-      space = false;
-      stage.classList.remove("space");
-    }
+    if (e.code === "Space") setSpace(false);
   });
   window.addEventListener("blur", () => {
-    space = false;
-    stage.classList.remove("space");
+    setSpace(false);
     cancelGesture();
   });
-  function snap(nodes, dx, dy) {
-    const b = C.bounds(nodes), ids = new Set(nodes.map((n) => n.id)), limit = 6 / state.viewport.zoom;
-    let bestX = limit, bestY = limit, guideX = null, guideY = null, resultX = dx, resultY = dy;
+  // Space reaches the canvas late or not at all when the key was pressed
+  // while keyboard focus sat elsewhere (Portal agent panel) or before the
+  // relayed message landed. setSpace is the single writer of the flag so the
+  // relay can feed it too, and a pending gesture that has not touched the
+  // document yet can still turn into a pan instead of dragging objects away.
+  function setSpace(down) {
+    if (space === down) return;
+    space = down;
+    stage.classList.toggle("space", down);
+    if (down && gesture && !gesture.started && (gesture.kind === "move" || gesture.kind === "select")) {
+      if (gesture.kind === "select") {
+        $("#marquee").hidden = true;
+        selected = new Set(gesture.selected);
+        render({ panels: false });
+      }
+      gesture = { kind: "pan", cx: gesture.px ?? gesture.cx, cy: gesture.py ?? gesture.cy, x: state.viewport.x, y: state.viewport.y, pointerId: gesture.pointerId };
+      stage.classList.add("panning");
+    }
+  }
+  function buildSnapTargets(nodes) {
+    const ids = new Set(nodes.map((n) => n.id));
+    const xs = [], ys = [];
     for (const n of state.nodes) {
       if (ids.has(n.id) || n.hidden || n.type === "group") continue;
-      for (const target of [n.x, n.x + n.width / 2, n.x + n.width]) for (const source of [b.x + dx, b.x + dx + b.width / 2, b.x + dx + b.width]) {
-        const d = target - source;
-        if (Math.abs(d) < bestX) {
-          bestX = Math.abs(d);
-          resultX = dx + d;
-          guideX = target;
-        }
-      }
-      for (const target of [n.y, n.y + n.height / 2, n.y + n.height]) for (const source of [b.y + dy, b.y + dy + b.height / 2, b.y + dy + b.height]) {
-        const d = target - source;
-        if (Math.abs(d) < bestY) {
-          bestY = Math.abs(d);
-          resultY = dy + d;
-          guideY = target;
-        }
-      }
+      xs.push(n.x, n.x + n.width / 2, n.x + n.width);
+      ys.push(n.y, n.y + n.height / 2, n.y + n.height);
     }
+    return { xs, ys };
+  }
+  function snap(nodes, dx, dy, precomputed = null) {
+    const b = C.bounds(nodes), limit = 6 / state.viewport.zoom;
+    const { xs, ys } = precomputed || buildSnapTargets(nodes);
+    const sx0 = b.x + dx, sx1 = sx0 + b.width / 2, sx2 = sx0 + b.width;
+    const sy0 = b.y + dy, sy1 = sy0 + b.height / 2, sy2 = sy0 + b.height;
+    let bestX = limit, bestY = limit, guideX = null, guideY = null, resultX = dx, resultY = dy;
+    for (let i = 0; i < xs.length; i++) {
+      const target = xs[i];
+      let d = target - sx0;
+      if (Math.abs(d) < bestX) { bestX = Math.abs(d); resultX = dx + d; guideX = target; }
+      d = target - sx1;
+      if (Math.abs(d) < bestX) { bestX = Math.abs(d); resultX = dx + d; guideX = target; }
+      d = target - sx2;
+      if (Math.abs(d) < bestX) { bestX = Math.abs(d); resultX = dx + d; guideX = target; }
+    }
+    for (let i = 0; i < ys.length; i++) {
+      const target = ys[i];
+      let d = target - sy0;
+      if (Math.abs(d) < bestY) { bestY = Math.abs(d); resultY = dy + d; guideY = target; }
+      d = target - sy1;
+      if (Math.abs(d) < bestY) { bestY = Math.abs(d); resultY = dy + d; guideY = target; }
+      d = target - sy2;
+      if (Math.abs(d) < bestY) { bestY = Math.abs(d); resultY = dy + d; guideY = target; }
+    }
+    showGuides([["x", guideX], ["y", guideY]]);
+    return { dx: resultX, dy: resultY };
+  }
+  function showGuides(guides) {
     const host = $("#guides");
     host.replaceChildren();
-    for (const [axis, value] of [["x", guideX], ["y", guideY]]) if (value !== null) {
+    for (const [axis, value] of guides) if (value !== null) {
       const el = document.createElement("div");
       el.className = "guide " + axis;
       el.style[axis === "x" ? "left" : "top"] = value * state.viewport.zoom + state.viewport[axis] + "px";
       host.append(el);
     }
-    return { dx: resultX, dy: resultY };
   }
   function textSource(el) {
+    if (el.tagName === "TEXTAREA") return el.value;
     // Chromium represents Enter as sibling DIVs with a placeholder BR on empty lines.
     // innerText counts those placeholder breaks twice under pre-wrap.
     function read(parent) {
@@ -1900,7 +2576,7 @@
   const textAutoHeight = (n) => n.type === "text" || n.type === "note";
   // A box only needs re-measuring when what it renders has changed; zoom is a CSS transform.
   const fitSignatures = new Map();
-  const fitSignature = (n) => JSON.stringify([displayText(n), n.width, n.fontSize || 20, n.fontWeight || 400, n.textAlign || "left", n.padding ?? null]);
+  const fitSignature = (n) => JSON.stringify([displayText(n), n.width, n.fontSize || 20, n.fontWeight || 400, n.textAlign || "left", n.lineHeight, n.letterSpacing, n.padding ?? null]);
   function fitContentHeight(n, el = nodeEls.get(n.id)) {
     const inner = el?.querySelector(".node-content");
     if (!inner || !el.isConnected) return false;
@@ -2021,22 +2697,10 @@
   function applyTextCommand(command) {
     const el = editing && nodeEls.get(editing.id)?.querySelector(".node-content");
     if (!el) return;
-    const selection = getSelection(), active = selection.rangeCount ? selection.getRangeAt(0) : null;
-    if (!active || !el.contains(active.commonAncestorContainer)) return;
-    const before = active.cloneRange();before.selectNodeContents(el);before.setEnd(active.startContainer, active.startOffset);
-    const start = before.toString().length, end = start + active.toString().length;
-    const source = textSource(el), edit = window.CanvasMarkdownEditor.transform(source,start,end,command);
-    // Normalize plaintext DOM before selecting a source range; this also handles Enter-created DIVs.
-    el.textContent = source;
-    const node = el.firstChild || el.appendChild(document.createTextNode(""));
-    const range = document.createRange();range.setStart(node,edit.start);range.setEnd(node,edit.end);
-    selection.removeAllRanges();selection.addRange(range);el.focus();
-    document.execCommand("insertText",false,edit.text);
-    if (edit.select && el.firstChild?.nodeType === Node.TEXT_NODE && edit.select[1] <= el.firstChild.length) {
-      const range = document.createRange();range.setStart(el.firstChild,edit.select[0]);range.setEnd(el.firstChild,edit.select[1]);selection.removeAllRanges();selection.addRange(range);
-    }
-    el.oninput?.();
+    const {source,start,end}=window.CanvasMarkdownEditor.snapshot(el);
+    window.CanvasMarkdownEditor.replace(el,window.CanvasMarkdownEditor.transform(source,start,end,command));
   }
+
   function mountTextTools() {
     textTools?.remove();
     textTools = document.createElement("div");textTools.className = "markdown-inline-tools";
@@ -2046,16 +2710,17 @@
     expand.onclick=()=>{
       const edit = editing, n = edit && state.nodes.find(n=>n.id===edit.id), el = n && nodeEls.get(n.id)?.querySelector(".node-content");
       if (!n || !el) return;
+      clearTimeout(linkedTimer);
       expandedEditor={};
       expandedEditor=window.CanvasMarkdownEditor.dialog({title:n.name || "编辑 Markdown",source:textSource(el),baseUrl:prdPath(n),
         onSave:async source=>{
-          if (edit.prdPath && source !== edit.original) {
+          if (edit.prdPath) {
             if (linkedSavePromise) await linkedSavePromise;
-            if (edit.prdPath && source !== edit.original) await saveLinkedMarkdown(edit.prdPath,source,edit.original);
+            await saveLinkedMarkdown(edit.prdPath,source,edit.original);
           }
-          edit.prdPath="";el.textContent=source;el.oninput?.();finishText();expandedEditor=null;
+          edit.prdPath="";el.value=source;el.oninput?.();finishText();expandedEditor=null;
         },
-        onCancel:()=>{expandedEditor=null;el.focus();}});
+        onCancel:()=>{expandedEditor=null;el.focus();if(edit.prdPath)queueLinkedSave(edit,n);}});
     };
     const done = document.createElement("button");done.type="button";done.textContent="完成";done.onpointerdown=e=>e.preventDefault();done.onclick=()=>finishText();
     textTools.append(expand,done);document.body.append(textTools);positionTextTools();
@@ -2066,27 +2731,40 @@
     setFloatingPanel("#property-popover", false);
     setFloatingPanel("#context-menu", false);
     const n = state.nodes.find((n2) => n2.id === id);
-    if (!n || effectiveLocked(n)) return;
+    if (!n || !["text", "note", "rect"].includes(n.type) || effectiveLocked(n) || agentHeld(n)) return;
+    agentTextSelection = null;
     selected = /* @__PURE__ */ new Set([id]);
     render();
-    const el = nodeEls.get(id)?.querySelector(".node-content");
+    let el = nodeEls.get(id)?.querySelector(".node-content");
     if (!el) return;
     if (prdPath(n)) n.text = displayText(n);
     checkpoint();
     editing = { id, prdPath: prdPath(n), original: n.text || "", historyLength: history.length - 1, composing: false };
     // Editing always uses the saved source, never the rendered Markdown DOM.
-    el.textContent = n.text || "";
-    el.contentEditable = "plaintext-only";
+    if (n.type === "text") {
+      const input=document.createElement("textarea");input.className="node-content";input.rows=1;
+      input.value=n.text || "";input.style.cssText=el.style.cssText;el.replaceWith(input);el=input;
+    } else {
+      el.textContent = n.text || "";
+      el.contentEditable = "plaintext-only";
+    }
     el.spellcheck = false;
-    el.setAttribute("aria-label", n.type === "text" ? "编辑 Markdown 文本" : "编辑便签");
+    el.setAttribute("aria-label", n.type === "text" ? "编辑文本" : n.flowShape ? "编辑流程图文字" : n.type === "rect" ? "编辑矩形文字" : "编辑便签");
     el.parentElement.classList.add("editing");
+    // render() ran before `editing` was set; drop the quick-create dots now that the label is being edited.
+    flowQuick?.sync();
     el.focus();
-    const range = document.createRange();
-    range.selectNodeContents(el);
-    const selection = window.getSelection();
-    selection.removeAllRanges();
-    selection.addRange(range);
-    el.onblur = () => { if (!expandedEditor) finishText(); };
+    if (n.type === "text") el.select();
+    else {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+    el.onblur = event => {
+      if (!expandedEditor && !event.relatedTarget?.closest('#context-menu[data-text-editing]')) finishText();
+    };
     el.oncompositionstart = () => {
       if (editing) editing.composing = true;
     };
@@ -2107,27 +2785,34 @@
       if (atBottom) el.scrollTop = el.scrollHeight;
       dirty = true;
       status("等待保存…", "busy");
-      persistDraft({ announce: false });
+      scheduleDraftPersist(120);
       clearTimeout(autoTimer);
       if (prdPath(node)) queueLinkedSave(editing, node);
       else autoTimer = setTimeout(() => save({ preserveEditing: true }), AUTOSAVE_DELAY);
     };
     if (n.type === "text") {
-      mountTextTools();
       el.onkeydown = event => {
         if (event.isComposing) return;
-        if ((event.metaKey || event.ctrlKey) && ["b","i","k"].includes(event.key.toLowerCase())) {
-          event.preventDefault();event.stopPropagation();applyTextCommand({b:"bold",i:"italic",k:"link"}[event.key.toLowerCase()]);
+        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {event.preventDefault();event.stopPropagation();finishText();return;}
+        window.CanvasMarkdownEditor.handleKey(event,el);
+      };
+    } else if (n.flowShape) {
+      // Flow labels are short: Enter commits, Shift+Enter breaks the line, IME composition never commits.
+      el.onkeydown = event => {
+        if (event.isComposing || event.keyCode === 229 || editing?.composing) return;
+        if (event.key === "Enter" && !event.shiftKey) {
+          event.preventDefault(); event.stopPropagation();
+          finishText(); stage.focus({ preventScroll: true });
         }
-        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {event.preventDefault();event.stopPropagation();finishText();}
-        if (event.key === "Tab") {event.preventDefault();document.execCommand("insertText",false,"  ");}
       };
     }
     positionSelectionTools();
   }
   function finishText(cancel = false) {
     if (!editing) return;
+    flushScheduledDraftPersist();
     const edit = editing;
+    fitSignatures.delete(edit.id);
     const n = state.nodes.find((item) => item.id === edit.id), el = nodeEls.get(edit.id)?.querySelector(".node-content");
     if (el) {
       n.text = textSource(el);
@@ -2223,12 +2908,24 @@
       notice("图片复制失败，请检查图片是否可读取并允许剪贴板访问后重试。");
     }
   }
-  function copySelection() {
+  const canvasClipboardType = "application/x-prota-canvas";
+  document.addEventListener("copy", (e) => {
+    if (e.target.matches("input,textarea,select") || e.target.isContentEditable || !selected.size) return;
+    copySelection(e);
+  });
+  function copySelection(event = null) {
     if (!selected.size) return;
-    clipboard = { nodes: clone(state.nodes.filter((n) => C.descendants(state.nodes, selected).has(n.id))), selected: [...selected], edges: clone((state.edges || []).filter(e => C.descendants(state.nodes, selected).has(e.fromInstanceId) && C.descendants(state.nodes, selected).has(e.toInstanceId))), sourcePath: location.pathname };
-    try {
-      localStorage.setItem(clipboardKey, JSON.stringify({ ...clipboard, at: Date.now() }));
-    } catch {
+    // Toolbar/menu copies must publish the same format as the native shortcut.
+    if (!event?.clipboardData && document.execCommand("copy")) return;
+    const ids = C.descendants(state.nodes, selected);
+    clipboard = { token: uid(), nodes: clone(state.nodes.filter(n => ids.has(n.id))), selected: [...selected],
+      edges: clone((state.edges || []).filter(e => ids.has(e.fromInstanceId) && ids.has(e.toInstanceId))),
+      sourcePath: location.pathname, savedAt: Date.now() };
+    writeStoredValue(clipboardKey, JSON.stringify(clipboard));
+    if (event?.clipboardData) {
+      event.clipboardData.setData(canvasClipboardType, clipboard.token);
+      event.clipboardData.setData("text/plain", clipboard.nodes.map(n => n.text || n.name || "").join("\n"));
+      event.preventDefault();
     }
     notice("已复制 " + selected.size + " 个对象");
     setTimeout(() => {
@@ -2237,39 +2934,88 @@
   }
   function loadClipboard() {
     try {
-      const stored = JSON.parse(localStorage.getItem(clipboardKey) || "null");
-      if (stored?.nodes?.length) clipboard = { nodes: clone(stored.nodes), selected: clone(stored.selected), edges: clone(stored.edges || []), sourcePath: stored.sourcePath };
+      const stored = JSON.parse(readStoredValue(clipboardKey) || "null");
+      if (stored?.nodes?.length && (stored.savedAt || stored.at || 0) >= (clipboard?.savedAt || 0)) clipboard = stored;
     } catch {
     }
     return clipboard;
   }
-  function pasteSelection(at = null) {
+  function pasteSelection(at = null, token = null) {
     const source = loadClipboard();
-    if (!source || !canEdit()) return false;
-    if (source.sourcePath !== location.pathname && source.nodes.some((n) => n.src && !n.src.startsWith("data:"))) {
-      notice("跨画布目前支持文本与基础组件；含业务代码或本地图片的对象请在原画布内复制。");
-      return false;
-    }
-    mutate(() => {
-      const copies = C.duplicate(source.nodes, source.selected, 40);
-      for (const n of copies.nodes) if (n.parentId && !copies.nodes.some((p) => p.id === n.parentId)) n.parentId = null;
-      const edgeOffset={x:40,y:40};
-      let target = at;
-      if (!target && source.sourcePath !== location.pathname) target = point(innerWidth / 2, innerHeight / 2);
-      if (target) {
-        const b = C.bounds(C.roots(copies.nodes, copies.selected)), dx = target.x - b.x - b.width / 2, dy = target.y - b.y - b.height / 2;
-        edgeOffset.x+=dx;edgeOffset.y+=dy;
-        for (const n of copies.nodes) {
-          n.x += dx;
-          n.y += dy;
-        }
+    if (!source || !canEdit() || (token && token !== source.token)) return false;
+    if (pastePromise) return true;
+    const acrossCanvases = source.sourcePath !== location.pathname;
+    const copies = C.duplicate(source.nodes, source.selected, 40);
+    if (!copies.nodes.length) return false;
+    const targetNodes = new Map(copies.nodes.map(node => [node.id, node]));
+    for (const node of copies.nodes) if (!targetNodes.has(node.parentId)) node.parentId = null;
+    const offset = { x: 40, y: 40 };
+    const stageRect = stage.getBoundingClientRect();
+    const target = at || (acrossCanvases ? point(stageRect.left + stageRect.width / 2, stageRect.top + stageRect.height / 2) : null);
+    if (target) {
+      const bounds = C.bounds(C.roots(copies.nodes, copies.selected));
+      const dx = target.x - bounds.x - bounds.width / 2, dy = target.y - bounds.y - bounds.height / 2;
+      offset.x += dx;
+      offset.y += dy;
+      for (const node of copies.nodes) {
+        node.x += dx;
+        node.y += dy;
       }
+    }
+    const edges = C.duplicateEdges(source.edges || [], copies.mapping, offset);
+    for (const edge of edges) for (const end of ["from", "to"]) {
+      const anchor = edge[end + "Anchor"], node = targetNodes.get(edge[end + "InstanceId"]);
+      if (!anchor || !node?.cloneFrom || anchor.src !== node.cloneFrom) continue;
+      const page = window.CanvasConnections.portablePageKey(anchor.page);
+      if (!page) continue;
+      const key = JSON.parse(page);
+      const oldFolder = node.cloneFrom.slice(0, node.cloneFrom.lastIndexOf("/") + 1);
+      if (!key[0].startsWith(oldFolder)) continue;
+      key[0] = node.src.slice(0, node.src.lastIndexOf("/") + 1) + key[0].slice(oldFolder.length);
+      anchor.src = node.src;
+      anchor.page = JSON.stringify(key);
+    }
+    const insert = () => mutate(() => {
       state.nodes.push(...copies.nodes);
-      const copiedEdges=C.duplicateEdges(source.edges || [], copies.mapping, edgeOffset);
-      if(copiedEdges.length)(state.edges ||= []).push(...copiedEdges);
+      if (edges.length) (state.edges ||= []).push(...edges);
       selected = new Set(copies.selected);
     });
+    const items = acrossCanvases ? source.nodes.filter(node => node.src && !node.src.startsWith("data:"))
+      .map(node => ({ sourceId: node.id, src: node.src, targetId: copies.mapping[node.id] })) : [];
+    if (!items.length) {
+      insert();
+      return true;
+    }
+    const origin = canvasRoute(source.sourcePath);
+    if (!local || !origin) {
+      notice("带源码或本地素材的画板可在同一工作区内跨画布粘贴。");
+      return true;
+    }
+    pastePromise = (async () => {
+      notice("正在复制画板和素材…");
+      try {
+        const response = await fetch("/api/canvas/paste-resources", {
+          method: "POST", signal: AbortSignal.timeout(30000), headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...routeContext(route), source: routeContext(origin), items })
+        });
+        const result = await response.json();
+        if (!response.ok) throw Error(result.error || "画板粘贴失败，请重试");
+        if (!canEdit()) throw Error("画布暂不可编辑，请重试粘贴");
+        for (const node of copies.nodes) {
+          delete node.cloneFrom;
+          if (node.type === "image" && result.assetPaths?.[node.src]) node.src = result.assetPaths[node.src];
+        }
+        insert();
+      } catch (error) {
+        notice(error.message || "画板粘贴失败，请重试");
+      } finally {
+        pastePromise = null;
+      }
+    })();
     return true;
+  }
+  function pasteFromClipboard(token) {
+    return Boolean(token) && pasteSelection(null, token);
   }
   async function images(files, at) {
     if (!canEdit()) return;
@@ -2320,7 +3066,7 @@
     mutate(() => {
       const node = { id: uid(), type: "text", name: String(payload.name || decodeURIComponent(source.pathname.split("/").pop())),
         x: Math.round(at.x), y: Math.round(at.y), width: 720, height: 100,
-        text: content, prdPath: source.pathname, markdownSource: source.pathname, color: "#ffffff", fontSize: 16, padding: 28 };
+        text: content, prdPath: source.pathname, markdownSource: source.pathname, color: "", fontSize: 20 };
       state.nodes.push(node);
       selected = new Set([node.id]);
     });
@@ -2338,21 +3084,55 @@
       dropPrd(e.dataTransfer.getData(prdDragType), at).catch(error => notice(error.message || "PRD 读取失败，请重试"));
       return;
     }
-    images(e.dataTransfer.files, at).catch(() => status("图片读取失败", "error"));
+    const files=[...e.dataTransfer.files];
+    const markdownFiles=files.filter(file=>/\.(md|markdown)$/i.test(file.name));
+    void (async()=>{
+      for (const [index,file] of markdownFiles.entries()) {
+        const text=(await file.text()).replace(/^\uFEFF/, "").replace(/\r\n?/g,"\n");
+        if (!canEdit()) return;
+        finishText();
+        mutate(()=>{
+          const node={id:uid(),type:"text",name:file.name,x:Math.round(at.x+index*32),y:Math.round(at.y+index*32),width:720,height:100,text,markdownDocument:true,color:"",fontSize:20};
+          state.nodes.push(node);selected=new Set([node.id]);
+        });
+      }
+      await images(files.filter(file=>!markdownFiles.includes(file)),at);
+    })().catch(()=>status("文件读取失败", "error"));
   });
+  function pasteText(text) {
+    if (!text.trim() || !canEdit()) return false;
+    const rect = stage.getBoundingClientRect();
+    const at = point(rect.left + stage.clientWidth / 2, rect.top + stage.clientHeight / 2);
+    const width = Math.min(560, Math.max(280, stage.clientWidth * 0.6 / state.viewport.zoom));
+    mutate(() => {
+      const n = { id: uid(), type: "text", name: "文本", text: text.replace(/\r\n?/g, "\n"),
+        x: Math.round(at.x - width / 2), y: Math.round(at.y - 50),
+        width, height: 100, color: "", fontSize: 20 };
+      state.nodes.push(n);
+      selected = new Set([n.id]);
+    });
+    stage.focus();
+    return true;
+  }
   document.addEventListener("paste", (e) => {
-    if (e.target.matches("input,textarea") || e.target.isContentEditable) return;
     clearTimeout(pasteTimer);
-    const files = [...e.clipboardData.files];
+    if (e.target.matches("input,textarea,select") || e.target.isContentEditable || !e.clipboardData || !canEdit()) return;
+    const data = e.clipboardData;
+    const files = [...data.files];
     if (files.length) {
       e.preventDefault();
       images(files).catch(() => status("图片读取失败", "error"));
-    } else if (pasteSelection()) e.preventDefault();
+    } else if (pasteFromClipboard(data.getData(canvasClipboardType))) {
+      e.preventDefault();
+    } else if (pasteText(data.getData("text/plain"))) {
+      e.preventDefault();
+    } else if (!data.types.length && pasteSelection()) e.preventDefault();
   });
   // Background saves persist the current source without committing the editor.
   // Explicit saves and outside clicks still finish editing.
   async function save({ preserveEditing = false, keepalive = false } = {}) {
     clearTimeout(autoTimer);
+    flushScheduledDraftPersist();
     if (gesture) {
       autoTimer = setTimeout(() => save({ preserveEditing: true }), AUTOSAVE_DELAY);
       return false;
@@ -2415,23 +3195,30 @@
           baseline = clone(result.state);
           render({ panels: false });
         } else {
-          const revision = Number(result.revision);
-          if (!Number.isSafeInteger(revision)) throw Error("保存失败，请重试");
+          const revision = result.revision;
+          if (!Number.isSafeInteger(revision) || revision < 0) throw Error("保存失败，请重试");
           baseline = clone(snapshot);
           baseline.revision = revision;
           state.revision = revision;
         }
         conflict = false;
-        if (dirty) persistDraft();
+        if (dirty) persistDraft({ announce: false });
         if (!dirty) {
           removeStoredValue(draftKey);
+          if (restoredConflictBackup && readStoredValue(draftKey + ":conflict-backup") === restoredConflictBackup) {
+            removeStoredValue(draftKey + ":conflict-backup");
+            restoredConflictBackup = null;
+          }
           $("#notice").hidden = true;
         }
+        if (snapshot.nodes.some(n => n.cloneFrom)) render({panels:false});
         status(dirty ? "有新的修改待保存" : "已保存", dirty ? "busy" : "");
         notify();
         return true;
       } catch (error) {
-        status(conflict ? "保存冲突" : "保存失败 · 已保留本机备份", "error");
+        dirty = true;
+        const backedUp = persistDraft({ announce: false });
+        status(conflict ? "保存冲突" : backedUp ? "保存失败 · 已保留本机备份" : "保存失败 · 请保持页面打开", "error");
         if (conflict) {
           try {
             backupLocal();
@@ -2466,7 +3253,8 @@
   }, 150);
   function backupLocal() {
     try {
-      localStorage.setItem(draftKey + ":conflict-backup", JSON.stringify({ state, baseline, savedAt: Date.now() }));
+      const result = writeStoredValue(draftKey + ":conflict-backup", JSON.stringify({ state, baseline, savedAt: Date.now() }));
+      if (!result.ok) throw result.error;
     } catch {
       notice("本机备份空间不足，当前修改仍保留在画布中。");
       throw Error("无法备份当前修改");
@@ -2493,7 +3281,7 @@
   }
   async function restoreLocalOverConflict() {
     try {
-      const backup = JSON.parse(localStorage.getItem(draftKey + ":conflict-backup") || "null");
+      const backup = JSON.parse(readStoredValue(draftKey + ":conflict-backup") || "null");
       if (!backup?.state) throw Error("未找到本机备份");
       const disk = await fetchDiskDocument();
       C.validate(backup.state);
@@ -2503,9 +3291,10 @@
       const apply = () => {
         checkpoint();
         try {
-          localStorage.setItem(draftKey + ":conflict-backup", JSON.stringify({ ...backup, disk }));
+          writeStoredValue(draftKey + ":conflict-backup", JSON.stringify({ ...backup, disk }));
         } catch {
         }
+        restoredConflictBackup = readStoredValue(draftKey + ":conflict-backup");
         const viewport = state.viewport;
         state = merged.state;
         state.viewport = viewport;
@@ -2526,26 +3315,65 @@
       notice("恢复失败：" + (error.message || "备份不可用"), [{ label: "读取最新版本", run: reloadLatestKeepBackup }]);
     }
   }
+  function backupNoticeToken(raw) {
+    let hash = 2166136261;
+    for (let i = 0; i < raw.length; i++) hash = Math.imul(hash ^ raw.charCodeAt(i), 16777619);
+    return raw.length + ":" + (hash >>> 0);
+  }
+  function keepCurrentDiscardBackup(raw) {
+    // Only discard the backup shown by this notice, never a newer receipt or
+    // the active recovery draft. No document state or disk content is changed.
+    if (readStoredValue(draftKey + ":conflict-backup") !== raw) return;
+    removeStoredValue(draftKey + ":conflict-backup");
+    removeStoredValue(draftKey + ":conflict-backup-dismissed");
+    conflictBackupNotice = null;
+    $("#notice").hidden = true;
+  }
   function offerConflictBackupRestore() {
     try {
-      const backup = JSON.parse(localStorage.getItem(draftKey + ":conflict-backup") || "null");
+      const raw = readStoredValue(draftKey + ":conflict-backup");
+      const backup = JSON.parse(raw || "null");
       if (!backup?.state) return;
+      // Older runtimes retained already-applied backups indefinitely. Retire
+      // one only when replaying its actual edits would leave this document unchanged.
+      if (backup.baseline) {
+        const useV2 = schemaEnabled || state.schemaVersion === 2 || backup.state.schemaVersion === 2;
+        const merged = C.mergeDocuments(materialize(backup.baseline, useV2), materialize(backup.state, useV2), state);
+        const content = doc => {
+          const normalize = value => Array.isArray(value) ? value.map(normalize) : value && typeof value === "object"
+            ? Object.fromEntries(Object.keys(value).sort().map(key => [key, normalize(value[key])])) : value;
+          const { revision, viewport, ...rest } = doc;
+          return JSON.stringify(normalize(rest));
+        };
+        if (!merged.conflicts.length && content(merged.state) === content(state)) {
+          removeStoredValue(draftKey + ":conflict-backup");
+          return;
+        }
+      }
+      const token = backupNoticeToken(raw);
+      if (readStoredValue(draftKey + ":conflict-backup-dismissed") === token) return;
       const at = new Date(backup.savedAt || Date.now());
       const time = `${at.getHours()}:${String(at.getMinutes()).padStart(2, "0")}`;
-      notice(`冲突前的本机修改已备份（${time}）`, [{ label: "恢复备份", primary: true, run: restoreLocalOverConflict }]);
+      notice(`冲突前的本机修改已备份（${time}）`, [
+        { label: "保留当前状态", primary: true, run: () => keepCurrentDiscardBackup(raw) },
+        { label: "恢复备份", run: restoreLocalOverConflict }
+      ]);
+      conflictBackupNotice = token;
     } catch {
     }
   }
-  async function focusAgent() {
+  async function focusAgent(adaptBoardState = false, textSelection = null) {
     if (readOnly) return;
-    finishText();
+    if ((await finishText()) === false) return;
+    agentTextSelection = textSelection;
+    notify();
     if (parent === window) {
       notice("请在 Prota 中使用当前 Agent。");
       return;
     }
     if (document.fullscreenElement) await document.exitFullscreen();
     if (fullscreenFallback) parent.postMessage({ type: "prota:canvas-fullscreen", active: false }, location.origin);
-    parent.postMessage({ type: "prota:canvas-open-agent" }, location.origin);
+    parent.postMessage({ type: "prota:canvas-open-agent", adaptBoardState: adaptBoardState === true }, location.origin);
   }
   // When the Agent run settles, fold its disk writes into local edits without discarding either
   // side; unresolved objects keep the local version and the merged document autosaves right after.
@@ -2593,9 +3421,10 @@
   function agentState(data) {
     const wasBusy = agentBusy, previousTargets = [...agentTargets];
     agentTargets = new Set(data.active ? data.targetIds || [] : []);
-    for (const [id, el] of nodeEls) el.classList.toggle("agent-target", agentTargets.has(id));
-    if (data.active || wasBusy) agentPending = false;
+    if (data.active || wasBusy) { agentPending = false; preparingTargets.clear(); }
     agentBusy = Boolean(data.active);
+    rebuildAgentProtectedIds();
+    for (const [id, el] of nodeEls) el.classList.toggle("agent-target", agentHeld(nodeIndex.byId.get(id)));
     document.body.classList.toggle("agent-working", agentBusy);
     if (agentBusy && !dirty && !saving) status("已保存 · Agent 正在修改");
     else if (wasBusy) {
@@ -2606,11 +3435,12 @@
       if (dirty || editing || saving) syncAgentOutcome().finally(settle);
       else settle();
     }
-    document.querySelectorAll("#add-board,#add-shape,#add-note,#image,#first-board,#ask-agent,[data-tool]:not([data-tool=select]):not([data-tool=hand])").forEach((button) => button.disabled = readOnly);
+    document.querySelectorAll("#add-board,#add-flowchart,#add-note,#image,#first-board,#ask-agent,[data-tool]:not([data-tool=select]):not([data-tool=hand])").forEach((button) => button.disabled = readOnly);
     renderInspector();
   }
   // Context menus replace the toolbar; its own More menu expands underneath it.
   function setFloatingPanel(selector, open) {
+    if ((selector === "#property-popover" && !open) || (open && selector !== "#property-popover")) closeInspectorDropdown();
     if (open) {
       for (const other of floatingPanels) if (other !== selector) $(other).hidden = true;
     }
@@ -2619,8 +3449,10 @@
       delete $(selector).dataset.boardVersions;
       document.querySelectorAll('.board-version[aria-expanded="true"]').forEach(button => button.setAttribute("aria-expanded", "false"));
     }
-    const more = $('#selection-tools [data-action="more"]');
-    more?.setAttribute("aria-expanded", String(!$("#context-menu").hidden && $("#context-menu").hasAttribute("data-selection-tools")));
+    for (const id of ["more", "align-more"]) {
+      const invokerButton = $(`#selection-tools [data-action="${id}"]`);
+      invokerButton?.setAttribute("aria-expanded", String(!$("#context-menu").hidden && $("#context-menu").hasAttribute("data-selection-tools")));
+    }
     positionSelectionTools();
   }
   function placeFloating(element, x, y) {
@@ -2629,20 +3461,23 @@
     element.style.left = Math.max(10, Math.min(innerWidth - w - 10, x)) + "px";
     element.style.top = Math.max(10, Math.min(innerHeight - h - 10, y)) + "px";
   }
-  function showMenu(items, x, y, invoker = document.activeElement, { keepSelectionTools = false } = {}) {
+  function showMenu(items, x, y, invoker = document.activeElement, { keepSelectionTools = false, textEditing = false } = {}) {
     if (!invoker || invoker === document.body) invoker = stage;
     closePalette();
     setFloatingPanel("#property-popover", false);
     const menu = $("#context-menu");
     menu.replaceChildren();
     delete menu.dataset.boardVersions;
+    delete menu.dataset.flowchart;
     menu.toggleAttribute("data-selection-tools", keepSelectionTools);
+    menu.toggleAttribute("data-text-editing", textEditing);
     menu.style.removeProperty("max-height");
     menuInvoker = invoker;
     for (const item of items) {
       if (item.divider) {
         const divider = document.createElement("div");
         divider.className = "menu-divider";
+        divider.setAttribute("role", "separator");
         menu.append(divider);
       } else if (item.heading) {
         const heading = document.createElement("div");
@@ -2653,7 +3488,13 @@
     }
     placeFloating(menu, x, y);
     if (keepSelectionTools) positionSelectionTools();
-    menu.querySelector("button:not(:disabled)")?.focus({ preventScroll: true });
+    // Keyboard-opened menus keep the focus-first-item behavior; pointer-opened
+    // menus (right-click) focus the menu shell so no focus ring lands on an item.
+    if (textEditing && !lastInputWasKeyboard) {
+      // Keep native textarea selection actively highlighted behind the pointer menu.
+      invoker.focus({ preventScroll: true });
+    } else if (lastInputWasKeyboard) menu.querySelector("button:not(:disabled)")?.focus({ preventScroll: true });
+    else menu.focus({ preventScroll: true });
   }
   function insertAt(kind, at) {
     const n = add(kind, at);
@@ -2667,7 +3508,9 @@
     }
   }
   function creationActions(at = null, category = "all") {
-    const defs = [["mobile", "手机画板", "frame", "boards"], ["web", "Web 画板", "frame", "boards"], ["board", "自由画板", "frame", "boards"], ["text", "文本", "type", "content"], ["note", "便签", "sticky-note", "content"], ["rect", "矩形", "shapes", "shapes"], ["ellipse", "圆形", "shapes", "shapes"], ["image", "图片", "image-plus", "content"]];
+    const defs = [["mobile", "手机画板", "frame", "boards"], ["web", "Web 画板", "frame", "boards"], ["board", "自由画板", "frame", "boards"], ["text", "文本", "type", "content"], ["note", "便签", "sticky-note", "content"], ["image", "图片", "image-plus", "content"]];
+    // Picker-only presets (text, circle) already exist as base kinds; keep only real flow shapes here.
+    defs.push(...Object.entries(flowShapes).filter(([, preset]) => preset.kind === "flow").map(([shape, preset]) => ["flow-"+shape, preset.label, preset.icon, "flowchart"]));
     return defs.filter(([, , , group]) => category === "all" || category === group).map(([kind, label, icon]) => ({ id: "add-" + kind, label, icon, disabled: !canEdit(), run: () => {
       if (kind === "image") {
         imageReplaceTarget = null;
@@ -2678,13 +3521,22 @@
   }
   function openCreateMenu(button, category) {
     const r = button.getBoundingClientRect();
-    showMenu(creationActions(null, category), r.left, Math.max(10, r.top - 300), button);
+    showMenu(creationActions(null, category), r.right + 12, r.top, button);
   }
   $("#add-board").onclick = (e) => openCreateMenu(e.currentTarget, "boards");
-  $("#add-shape").onclick = (e) => openCreateMenu(e.currentTarget, "shapes");
+  // The flowchart toolbar and context menu share the quick-create shape grid.
+  function openFlowchartMenu(button, at = null) {
+    if (!flowQuick || !canEdit()) return;
+    setFloatingPanel("#context-menu", false);
+    const r = button.getBoundingClientRect();
+    flowQuick.openPicker(r.right + 12, r.top, at, button);
+    const panel = $("#flow-shape-picker");
+    panel.style.top = Math.max(8, Math.min(innerHeight - panel.offsetHeight - 8, r.top)) + "px";
+  }
+  $("#add-flowchart").onclick = e => openFlowchartMenu(e.currentTarget);
   $("#more-tools").onclick = (e) => {
     const rect = e.currentTarget.getBoundingClientRect();
-    showMenu(creationActions().filter((a) => ["add-note", "add-image"].includes(a.id)), rect.left, rect.top - 300, e.currentTarget);
+    showMenu(creationActions().filter((a) => ["add-note", "add-image"].includes(a.id)), rect.right + 12, rect.top, e.currentTarget);
   };
   $("#add-note").onclick = () => add("note");
   $("#ask-agent").onclick = focusAgent;
@@ -2693,7 +3545,11 @@
     setFloatingPanel("#property-popover", false);
     stage.focus();
   };
-  $("#notice-dismiss").onclick = () => $("#notice").hidden = true;
+  $("#notice-dismiss").onclick = () => {
+    if (conflictBackupNotice) writeStoredValue(draftKey + ":conflict-backup-dismissed", conflictBackupNotice);
+    conflictBackupNotice = null;
+    $("#notice").hidden = true;
+  };
   document.querySelectorAll("[data-tool]").forEach((button) => button.onclick = () => {
     finishText();
     exitInteraction();
@@ -2702,6 +3558,7 @@
   });
   function openNodeMenu(el, clientX, clientY, { includeBoardAdd = false } = {}) {
     if (!el) return;
+    lastInputWasKeyboard = false;
     if (!selected.has(el.dataset.id)) {
       selected = /* @__PURE__ */ new Set([el.dataset.id]);
       groupContext = null;
@@ -2711,17 +3568,59 @@
     const items = [...primary];
     if (primary.length && more.length) items.push({ divider: true });
     items.push(...more);
+    if (canEdit() && current().some(n => n.type === "board" || n.type === "group")) {
+      const duplicate = items.find(item => item.id === "duplicate");
+      if (duplicate) duplicate.label = "创建副本";
+      items.splice(duplicate ? items.indexOf(duplicate) : 0, 0, {
+        id: "copy-objects", label: "复制到剪贴板", icon: "copy",
+        shortcut: /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ C" : "Ctrl C",
+        run: () => copySelection()
+      });
+    }
     const board = state.nodes.find((n) => n.id === el.dataset.id && n.type === "board");
     if (includeBoardAdd && board && !effectiveLocked(board) && canEdit()) {
       const at = point(clientX, clientY);
-      items.push({ divider: true }, { heading: "添加到此画板" }, ...creationActions(at).filter((a) => ["add-text", "add-note", "add-rect", "add-ellipse", "add-image"].includes(a.id)));
+      items.push({ divider: true }, { heading: "添加到此画板" }, ...creationActions(at).filter((a) => ["add-text", "add-note", "add-image"].includes(a.id)));
     }
     showMenu(items, clientX, clientY);
   }
   window.addEventListener("contextmenu", (e) => {
     consumeFocusedContextMenu(e);
   }, true);
+  function openTextMenu(el, event) {
+    const edit = editing, { source, start, end } = window.CanvasMarkdownEditor.snapshot(el);
+    const restore = () => {
+      if (editing !== edit || !el.isConnected) return false;
+      el.focus({ preventScroll: true });
+      el.setSelectionRange(start, end);
+      return true;
+    };
+    const copy = async cut => {
+      try {
+        await navigator.clipboard.writeText(source.slice(start, end));
+        if (restore() && cut) document.execCommand("insertText", false, "");
+      } catch { restore(); notice("无法访问剪贴板，请使用键盘快捷键。"); }
+    };
+    const items = [
+      { id: "text-cut", label: "剪切", icon: "scissors", disabled: start === end, run: () => copy(true) },
+      { id: "text-copy", label: "复制", icon: "copy", disabled: start === end, run: () => copy(false) },
+      { id: "text-paste", label: "粘贴", icon: "clipboard-paste", run: async () => {
+        try { const text = await navigator.clipboard.readText(); if (restore()) document.execCommand("insertText", false, text); }
+        catch { restore(); notice("无法访问剪贴板，请使用键盘快捷键。"); }
+      } },
+      { id: "text-select-all", label: "全选", icon: "type", run: () => { if (restore()) el.select(); } },
+      { divider: true },
+      { id: "text-agent", label: "Prota", icon: "sparkles", agent: true, run: () => focusAgent(false, start < end ? { id: edit.id, source, start, end } : null) }
+    ];
+    lastInputWasKeyboard = false;
+    showMenu(items, event.clientX, event.clientY, el, { textEditing: true });
+  }
   stage.addEventListener("contextmenu", (e) => {
+    if (editing && e.target.matches("textarea.node-content") && state.nodes.find(n => n.id === editing.id)?.type === "text") {
+      e.preventDefault();
+      openTextMenu(e.target, e);
+      return;
+    }
     if (e.target.isContentEditable || e.target.closest("#property-popover,#selection-tools,.floating")) return;
     e.preventDefault();
     finishText();
@@ -2749,7 +3648,8 @@
       showMenu([
         { heading: "添加到这里" },
         { id: "add-board", label: "画板", icon: "frame", disabled: !canEdit(), run: () => showMenu(creationActions(at, "boards"), e.clientX, e.clientY) },
-        ...creationActions(at).filter((a) => !["add-mobile", "add-web", "add-board"].includes(a.id) && !a.id.startsWith("add-component")),
+        ...creationActions(at).filter((a) => !["add-mobile", "add-web", "add-board"].includes(a.id) && !a.id.startsWith("add-component") && !a.id.startsWith("add-flow-")),
+        { id: "flowchart", label: "流程图", icon: "flowchart", disabled: !canEdit(), run: () => { setFloatingPanel("#context-menu", false); flowQuick?.openPicker(e.clientX, e.clientY, at, stage); } },
         { divider: true },
         { id: "paste", label: "粘贴", icon: "clipboard-paste", shortcut: "⌘ V", disabled: !loadClipboard() || !canEdit(), run: () => pasteSelection(at) },
         { divider: true },
@@ -2759,14 +3659,17 @@
   });
   document.addEventListener("pointerdown", (e) => {
     if (!e.target.closest("#context-menu") && !e.target.closest("[aria-haspopup=menu]") && !e.target.closest("#command-palette")) setFloatingPanel("#context-menu", false);
-    if (!e.target.closest("#property-popover") && !e.target.closest("#selection-tools")) setFloatingPanel("#property-popover", false);
+    if (!e.target.closest("#property-popover,#node-colors") && !e.target.closest("#selection-tools")) setFloatingPanel("#property-popover", false);
+  });
+  $("#context-menu").addEventListener("pointerdown", e => {
+    if (e.currentTarget.hasAttribute("data-text-editing")) e.preventDefault();
   });
   $("#context-menu").addEventListener("keydown", (e) => {
     const buttons = [...$("#context-menu").querySelectorAll("button:not(:disabled)")], index = buttons.indexOf(document.activeElement);
     if (["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) {
       e.preventDefault();
       e.stopPropagation();
-      const next = e.key === "Home" ? 0 : e.key === "End" ? buttons.length - 1 : (index + (e.key === "ArrowDown" ? 1 : buttons.length - 1)) % buttons.length;
+      const next = e.key === "Home" ? 0 : e.key === "End" ? buttons.length - 1 : index === -1 ? (e.key === "ArrowDown" ? 0 : buttons.length - 1) : (index + (e.key === "ArrowDown" ? 1 : buttons.length - 1)) % buttons.length;
       buttons[next]?.focus();
     }
     if (e.key === "Escape") {
@@ -2792,7 +3695,7 @@
       const { primary, more } = contextActions();
       for (const action of [...primary, ...more].filter((a) => !a.disabled)) push(action.label, action.icon, action.shortcut || "", (event, rect) => action.run(event, rect || $("#selection-tools").getBoundingClientRect()), "ctx-" + action.id);
     }
-    if (!readOnly && localStorage.getItem(draftKey + ":conflict-backup")) push("恢复冲突前的本机备份", "undo-2", "", restoreLocalOverConflict);
+    if (!readOnly && readStoredValue(draftKey + ":conflict-backup")) push("恢复冲突前的本机备份", "undo-2", "", restoreLocalOverConflict);
     if (!readOnly) push("交给当前 Agent", "sparkles", "", () => focusAgent());
     return list;
   }
@@ -2869,7 +3772,7 @@
     return { x: b.x * v.zoom + v.x, y: b.y * v.zoom + v.y, width: b.width * v.zoom, height: b.height * v.zoom };
   }
   function overlayObstacles(extra = []) {
-    return [".canvas-identity", ".view-tools", ".creation-tools", ".zoom-tools", "#notice", ...extra].map((selector) => $(selector)).filter((el) => el && !el.hidden).map((el) => {
+    return [".canvas-identity", ".right-tools", ".creation-tools", "#notice", ...extra].map((selector) => $(selector)).filter((el) => el && !el.hidden).map((el) => {
       const r = el.getBoundingClientRect();
       return { x: r.x - 5, y: r.y - 5, width: r.width + 10, height: r.height + 10 };
     });
@@ -2886,19 +3789,27 @@
       return;
     }
     box.hidden = false;
-    const pos = C.placeOverlay({ anchor, width: box.offsetWidth, height: box.offsetHeight, viewport: { width: innerWidth, height: innerHeight }, obstacles: overlayObstacles() });
+    const dotRects = flowQuick?.dotRects() || [];
+    const titleRects = selectedRoots().flatMap(({ id }) => {
+      const title = nodeEls.get(id)?.querySelector(":scope > .node-title");
+      return title?.getClientRects().length ? [title.getBoundingClientRect()] : [];
+    });
+    const gap = selected.has(flowQuick?.dottedNode()) ? 50 : 16;
+    const pos = C.placeOverlay({ anchor, width: box.offsetWidth, height: box.offsetHeight, viewport: { width: innerWidth, height: innerHeight }, obstacles: [...overlayObstacles(), ...titleRects, ...dotRects], adjacent: true, gap });
     box.style.left = pos.x + "px";
     box.style.top = pos.y + "px";
     box.dataset.placement = pos.placement;
     const menu = $("#context-menu");
     if (!menu.hidden && menu.hasAttribute("data-selection-tools")) {
       const rect = box.getBoundingClientRect();
-      menu.style.left = Math.max(10, Math.min(innerWidth - menu.offsetWidth - 10, rect.right - menu.offsetWidth)) + "px";
-      menu.style.top = rect.bottom + 6 + "px";
-      menu.style.maxHeight = Math.max(0, innerHeight - rect.bottom - 16) + "px";
+      menu.style.maxHeight = Math.max(0, innerHeight - 24) + "px";
+      const menuPos = C.placeOverlay({ anchor: { x: rect.x, y: rect.y, width: rect.width, height: rect.height }, width: menu.offsetWidth, height: menu.offsetHeight, viewport: { width: innerWidth, height: innerHeight }, obstacles: overlayObstacles(), placement: "popover", gap: 10 });
+      menu.style.left = menuPos.x + "px";
+      menu.style.top = menuPos.y + "px";
     }
   }
   function notice(text, actionList = []) {
+    conflictBackupNotice = null;
     $("#notice-text").textContent = text;
     const container = $("#notice-actions");
     const list = Array.isArray(actionList) ? actionList : actionList ? [actionList] : [];
@@ -2948,6 +3859,7 @@
   function setTool(value) {
     tool = value;
     connections?.setTool(value);
+    flowQuick?.sync();
     stage.classList.remove("tool-select", "tool-hand", "tool-text", "tool-rect", "tool-ellipse", "tool-board", "tool-connect");
     stage.classList.add("tool-" + value);
     document.querySelectorAll("[data-tool]").forEach((b) => {
@@ -3073,11 +3985,13 @@
         if (!loaded || dirty || editing || saving || !old.isConnected) { next.remove(); ok = false; continue; }
         next.onload = next.onerror = null;
         // The replacement keeps the same Escape/annotation behavior as an original board.
-        next.addEventListener("load", () => attachBoardFrameEvents(id, next));
+        next.addEventListener("load", () => { attachBoardFrameEvents(id, next); restorePinnedBoard(id, next); });
         attachBoardFrameEvents(id, next);
         old.replaceWith(next); next.removeAttribute("style");
       }
       if (snapshotUrl) boardPreviewUrls.set(id, url); else boardPreviewUrls.delete(id);
+      const activeFrame = nodeEls.get(id)?.querySelector("iframe");
+      if (activeFrame) restorePinnedBoard(id, activeFrame);
       // Mark the rendered signature without rerendering unrelated boards.
       const el = nodeEls.get(id);
       if (el) el.dataset.signature = nodeContentSignature(node);
@@ -3168,6 +4082,9 @@
       fullscreenFallback = Boolean(data.active);
       updateFullscreen();
     }
+    // The Portal relays Space held while its own document had focus, so the
+    // pan gesture still works after using the agent panel (see setSpace).
+    if (data.type === "prota:canvas-key" && data.code === "Space") setSpace(Boolean(data.down));
   });
   // Inspector events born inside the annotated board frame are relayed to the
   // Portal with the board identity attached; only the currently annotated
@@ -3188,7 +4105,7 @@
   });
   function saveOnHide() {
     if (readOnly || !dirty) return;
-    persistDraft();
+    persistDraft({ announce: false });
     void save({ preserveEditing: true, keepalive: true });
   }
   window.addEventListener("pagehide", saveOnHide);
@@ -3199,9 +4116,8 @@
     if (dirty && !conflict) void save({ preserveEditing: true });
   });
   window.addEventListener("beforeunload", (e) => {
-    // Browser shutdown cannot wait for a request. The synchronous draft is
-    // restored automatically on the next visit, even if keepalive fails.
-    if (dirty && !readOnly && (!persistDraft() || editing?.prdPath || linkedSavePromise)) {
+    // A session copy survives refresh but not closing this browser tab.
+    if (dirty && !readOnly && (!persistDraft({ requireLocal: true }) || editing?.prdPath || linkedSavePromise)) {
       e.preventDefault();
       e.returnValue = "";
     }
@@ -3249,20 +4165,28 @@
         baseline = clone(draft.baseline);
         changed();
       } else {
-        // Merge independent disk changes automatically; conflicting fields
-        // still require a choice and retain both the draft and disk backup.
-        writeStoredValue(draftKey + ":conflict-backup", JSON.stringify(draft));
-        recoveringDraft = true;
-        draftRecovery = restoreLocalOverConflict().finally(() => {
-          recoveringDraft = false;
-          draftRecovery = null;
-          render();
-        });
+        // Independent edits are ordinary recovery, not a conflict backup.
+        const useV2 = schemaEnabled || state.schemaVersion === 2 || draft.state.schemaVersion === 2;
+        const merged = C.mergeDocuments(materialize(draft.baseline, useV2), materialize(draft.state, useV2), state);
+        if (!merged.conflicts.length) {
+          state = merged.state;
+          baseline = clone(initialDocument);
+          changed();
+        } else {
+          const backup = writeStoredValue(draftKey + ":conflict-backup", JSON.stringify(draft));
+          if (!backup.ok) throw backup.error;
+          recoveringDraft = true;
+          draftRecovery = restoreLocalOverConflict().finally(() => {
+            recoveringDraft = false;
+            draftRecovery = null;
+            render();
+          });
+        }
       }
     }
   } catch {
   }
-  if ($("#notice").hidden) offerConflictBackupRestore();
+  if (!recoveringDraft && $("#notice").hidden) offerConflictBackupRestore();
   if (startupError) {
     document.body.classList.add("readonly");
     $("#empty h1").textContent = "暂时无法打开这张画布";
@@ -3270,10 +4194,25 @@
     notice(startupError.message, [{ label: "刷新重试", run: () => location.reload() }]);
   }
   connections = window.CanvasConnections.install({
-    state: () => state, canEdit, focus: ids => fit(state.nodes.filter(n => ids.includes(n.id)), {animate: true, align: state.focusAlignment || "center"}), tool: () => tool, panning: () => space || tool === "hand",
-    mutate: fn => mutate(() => fn(state)), setTool,
+    state: () => state, canEdit, blocked: n => effectiveLocked(n) || agentHeld(n), panBy: (dx, dy) => { state.viewport.x += dx; state.viewport.y += dy; persistView(); }, focus: ids => fit(state.nodes.filter(n => ids.includes(n.id)), {animate: true, align: state.focusAlignment || "center"}), tool: () => tool, panning: () => space || tool === "hand",
+    mutate: (fn, options) => mutate(() => fn(state), options), setTool,
+    openShapePicker: connection => flowQuick?.openFromConnection(connection),
     clearSelection: () => { selected.clear(); finishText(); exitInteraction(); renderInspector(); updateSelectionFrame(); },
   });
+  flowQuick = window.CanvasFlowQuickCreate?.install({
+    state: () => state, canEdit, blocked: n => effectiveLocked(n) || agentHeld(n), tool: () => tool, panning: () => space || tool === "hand",
+    editing: () => Boolean(editing), annotating: () => Boolean(annotationBoardId), interacting: () => Boolean(interacting),
+    selection: () => selected.size === 1 ? state.nodes.find(n => selected.has(n.id)) || null : null,
+    multiSelected: id => selected.size > 1 && selected.has(id),
+    connectionStyle: () => connections.getDefaultStyle(),
+    resolveAnchor: (...args) => connections.resolveAnchor(...args),
+    select: id => { finishText(); groupContext = null; selected = new Set([id]); render(); },
+    // One mutate per quick action keeps node and edge in a single undo record.
+    mutate: fn => mutate(() => fn(state)),
+    insert: (id, at) => at ? insertAt("flow-" + id, at) : insertFlowShape(id),
+    worldPoint: point, notice: text => notice(text),
+    nudgeViewport: (dx, dy) => { state.viewport.x += dx; state.viewport.y += dy; persistView(); },
+  }) || null;
   render();
   if (!restoredView && !readOnly && state.nodes.length) {
     const initial = state.nodes.filter(n => (state.initialFocusNodeIds || []).includes(n.id));
@@ -3286,8 +4225,11 @@
     const iframe = nodeEls.get(node.id)?.querySelector("iframe") || null;
     return { boardId: boardFolderOf(node), boardPath: node.src || "", nodeId: node.id, iframe };
   }
-  window.protaCanvas = { runtimeVersion: 33, previewSyncVersion: 2, importPrd: (payload, x, y) => dropPrd(payload, point(x, y)), syncPrds, connections: { create: (...args) => connections.add(...args), update: (...args) => connections.update(...args), getRoutes: () => clone(connections.getRoutes()), getSelection: () => connections.getSelection() }, focus: (ids) => fit(state.nodes.filter(n => ids.includes(n.id)), {animate: true, align: state.focusAlignment || "center"}), getBoardFrame, getActiveBoard: () => interacting ? getBoardFrame(interacting) : null, getAnnotationState: () => ({ active: Boolean(annotationBoardId), boardId: annotationBoardId ? boardFolderOf(state.nodes.find(n => n.id === annotationBoardId)) : "", nodeId: annotationBoardId || "" }), enterBoardAnnotation, exitBoardAnnotation, getState: () => clone(state), getSelection: () => [...selected], isDirty: () => dirty, save, prepareNavigation, fit, reloadFromDisk, refreshBoards, agentState, setPreparing(value) {
+  window.protaCanvas = { shellFormat: window.__protaCanvasRuntimeManifest ? "shared-v1" : "legacy", runtimeHash: window.__protaCanvasRuntimeManifest?.runtimeHash || null, documentSchema: initialDocument.schemaVersion, runtimeVersion: 66, colorControlVersion: 2, previewSyncVersion: 2, importPrd: (payload, x, y) => dropPrd(payload, point(x, y)), syncPrds, connections: { create: (...args) => connections.add(...args), update: (...args) => connections.update(...args), getRoutes: () => clone(connections.getRoutes()), getSelection: () => connections.getSelection() }, focus: (ids) => fit(state.nodes.filter(n => ids.includes(n.id)), {animate: true, align: state.focusAlignment || "center"}), getBoardFrame, getActiveBoard: () => interacting ? getBoardFrame(interacting) : null, getAnnotationState: () => ({ active: Boolean(annotationBoardId), boardId: annotationBoardId ? boardFolderOf(state.nodes.find(n => n.id === annotationBoardId)) : "", nodeId: annotationBoardId || "" }), enterBoardAnnotation, exitBoardAnnotation, getState: () => clone(state), getSelection: () => [...selected], isDirty: () => dirty, save, prepareNavigation, pasteFromClipboard, fit, reloadFromDisk, refreshBoards, agentState, setPreparing(value, targetIds = [...selected]) {
     agentPending = Boolean(value);
+    preparingTargets = new Set(value ? targetIds : []);
+    rebuildAgentProtectedIds();
+    for (const [id, el] of nodeEls) el.classList.toggle("agent-target", agentHeld(nodeIndex.byId.get(id)));
     panelKey = "";
     renderInspector();
   } };

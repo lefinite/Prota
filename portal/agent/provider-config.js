@@ -442,6 +442,7 @@ class AgentProviderConfigStore {
         this.providers = [];
         this.activeProviderId = null;
         this.selectedProviderId = null;
+        this.defaultPermissionMode = null;
     }
 
     setPresets(presets) {
@@ -449,6 +450,7 @@ class AgentProviderConfigStore {
     }
 
     load() {
+        this.defaultPermissionMode = this.normalizePermissionMode(this.readStorage('provider-default-permission-mode', null));
         this.migrateLegacyProviderConfig();
         const storedProviders = this.readStorage('providers', null);
         this.providers = this.normalizeProviderInstances(storedProviders);
@@ -469,12 +471,15 @@ class AgentProviderConfigStore {
             if (usedIds.has('integration:magpie')) return false;
             usedIds.add('integration:magpie'); return true;
         }).map((provider) => {
-            if (provider.id === 'integration:magpie' || provider.adapter === 'magpie') return { id: 'integration:magpie', kind: 'integration', adapter: 'magpie', label: 'Magpie', presetId: null, apiType: 'openai-responses', model: '', baseURL: '', apiKey: '', sdkOptions: {}, models: [], endpointCandidates: [] };
+            if (provider.id === 'integration:magpie' || provider.adapter === 'magpie') return { id: 'integration:magpie', kind: 'integration', adapter: 'magpie', label: 'Magpie', presetId: null, apiType: 'openai-responses', model: '', baseURL: '', apiKey: '', sdkOptions: {}, models: [], endpointCandidates: [],
+                ...(typeof provider.pinnedModelId === 'string' && provider.pinnedModelId.trim() ? { pinnedModelId: provider.pinnedModelId.trim().slice(0, 500) } : {}),
+                ...(Array.isArray(provider.enabledModels) ? { enabledModels: [...new Set(provider.enabledModels.filter(v => typeof v === 'string' && v.trim()))] } : {}) };
             const normalized = cloneAgentProviderValue(provider, { ...provider });
             let id = String(normalized.id || '').trim();
             if (!id || usedIds.has(id)) id = createAgentProviderInstanceId();
             usedIds.add(id);
             normalized.id = id;
+            if (normalized.presetId === 'None') normalized.presetId = null;
             normalized.sdkOptions = cloneAgentProviderValue(normalized.sdkOptions, {});
             delete normalized.sdkOptions.planMode;
             if (normalized.sdkOptions.permissionMode === 'plan') normalized.sdkOptions.permissionMode = 'default';
@@ -588,6 +593,7 @@ class AgentProviderConfigStore {
     }
 
     persistIds() {
+        this.writeStorage('provider-default-permission-mode', this.defaultPermissionMode);
         this.writeStorage('active-provider-id', this.activeProviderId);
         this.writeStorage('selected-provider-id', this.selectedProviderId);
     }
@@ -595,12 +601,14 @@ class AgentProviderConfigStore {
     exportState() {
         return {
             providers: this.providers,
+            defaultPermissionMode: this.defaultPermissionMode,
             activeProviderId: this.activeProviderId,
             selectedProviderId: this.selectedProviderId
         };
     }
 
     replaceState(state) {
+        this.defaultPermissionMode = this.normalizePermissionMode(state?.defaultPermissionMode);
         this.providers = this.normalizeProviderInstances(state?.providers);
         this.activeProviderId = state?.activeProviderId || null;
         this.selectedProviderId = state?.selectedProviderId || null;
@@ -611,6 +619,10 @@ class AgentProviderConfigStore {
         this.ensureValidSelection();
         this.writeStorage('providers', this.providers);
         this.persistIds();
+    }
+
+    normalizePermissionMode(value) {
+        return ['default', 'acceptEdits', 'dontAsk', 'bypassPermissions'].includes(value) ? value : null;
     }
 
     createFromPreset(presetId) {
@@ -699,12 +711,14 @@ class AgentProviderConfigStore {
         const has = (key) => Object.prototype.hasOwnProperty.call(draft, key);
         if (has('presetId')) provider.presetId = draft.presetId || null;
         if (has('models')) provider.models = [...new Set(draft.models || [])];
+        if (has('enabledModels')) provider.enabledModels = [...new Set(draft.enabledModels || [])];
         provider.label = (has('label') ? draft.label : provider.label) || '未命名供应商';
         provider.apiType = (has('apiType') ? draft.apiType : provider.apiType) || 'anthropic-messages';
         provider.model = has('model') ? draft.model : (provider.model || '');
         provider.baseURL = has('baseURL') ? draft.baseURL : (provider.baseURL || '');
         provider.apiKey = has('apiKey') ? draft.apiKey : (provider.apiKey || '');
         provider.sdkOptions = has('sdkOptions') ? (draft.sdkOptions || {}) : (provider.sdkOptions || {});
+        if (has('modelOptionsById')) provider.modelOptionsById = cloneAgentProviderValue(draft.modelOptionsById, {});
         if (has('modelCapabilities')) provider.modelCapabilities = JSON.parse(JSON.stringify(draft.modelCapabilities || {}));
         provider.endpointCandidates = this.getEndpointCandidates(provider);
         provider.updatedAt = Date.now();
@@ -714,8 +728,11 @@ class AgentProviderConfigStore {
 
     buildConfig(provider = this.getActiveProvider()) {
         if (!provider) return { provider: '', apiType: 'anthropic-messages', model: '', baseURL: '', apiKey: '', sdkOptions: {} };
-        if (provider.id === 'integration:magpie') return { provider: 'integration:magpie', kind: 'integration', adapter: 'magpie', sdkOptions: {} };
+        if (provider.id === 'integration:magpie') return { provider: 'integration:magpie', kind: 'integration', adapter: 'magpie', sdkOptions: {},
+            ...(provider.pinnedModelId ? { pinnedModelId: provider.pinnedModelId } : {}) };
         const preset = provider.presetId ? this.getPreset(provider.presetId) : null;
+        const options = provider.modelOptionsById;
+        const modelOptions = options && Object.hasOwn(options, provider.model) ? options[provider.model] : {};
         return {
             provider: provider.presetId || provider.id,
             providerId: provider.id,
@@ -725,7 +742,7 @@ class AgentProviderConfigStore {
             apiKey: provider.apiKey || '',
             sdkOptions: provider.sdkOptions || {},
             models: this.getModelOptions(provider),
-            modelCapabilities: JSON.parse(JSON.stringify(provider.modelCapabilities || {})),
+            modelCapabilities: cloneAgentProviderValue({ ...provider.modelCapabilities, ...modelOptions }, {}),
             endpointCandidates: this.getEndpointCandidates(provider)
         };
     }
@@ -745,8 +762,15 @@ class AgentProviderConfigStore {
         return Array.from(new Set([
             ...(preset?.models || []),
             ...(provider?.models || []),
+            ...(provider?.enabledModels || []),
             provider?.model
         ].filter(Boolean)));
+    }
+
+    getEnabledModels(provider = this.getSelectedProvider()) {
+        return Array.isArray(provider?.enabledModels)
+            ? [...new Set(provider.enabledModels.filter(v => typeof v === 'string' && v.trim()))]
+            : (provider?.model ? [provider.model] : []);
     }
 
     mergeModels(models = []) {

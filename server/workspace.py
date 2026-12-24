@@ -4,6 +4,7 @@ Application files and credentials never move with a workspace. Nothing switches
 until the complete asset copy has been verified; the source is never deleted.
 """
 import hashlib
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -20,9 +21,11 @@ APP_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_DIR = Path(os.environ.get('READIFY_CONFIG_DIR', str(Path.home() / '.config' / 'prota'))).expanduser()
 CONFIG_PATH = CONFIG_DIR / 'workspace.json'
 LOCK_PATH = CONFIG_DIR / 'workspace.lock'
-ASSET_PATHS = ('src/pages', 'assets', 'shares', 'data/projects.json', 'data/settings.json',
+ASSET_PATHS = ('src/pages', 'src/template-library', 'assets', 'shares', 'data/projects.json', 'data/settings.json',
                'data/agent-sessions', 'data/agent-uploads', 'data/agent-checkpoints', 'data/active-prd-context.json',
-               'data/share-archive', 'data/published-static', 'data/share-management.json')
+               'data/share-archive', 'data/published-static', 'data/share-management.json', 'data/share-retention-pending.json',
+               'data/share-access.json', 'data/share-passwords.json', 'data/share-mcp-tokens.json', 'data/share-mcp-drafts',
+               'data/user-edits.sqlite3', 'data/user-edit-assets')
 _job = None
 _mutex = threading.Lock()
 
@@ -134,6 +137,63 @@ def bridge_locked():
 
 
 
+WORKSPACE_AGENTS_MARKER = '<!-- prota-workspace-guidance:v2 -->'
+
+
+def build_workspace_agents_guidance(app_root=None):
+    app = Path(app_root or APP_ROOT).resolve()
+    return f"""{WORKSPACE_AGENTS_MARKER}
+# Prota 业务工作区规约
+
+## 1. 运行上下文与路径隔离
+
+- 程序安装目录：`{app}`
+- 内置模板源：`{app / "src/templates"}`
+- 一键建页 / 迭代 / 同步工具：`node {app}/tools/prota-page.mjs`
+- 所有页面（`src/pages/`）、配置（`data/projects.json`）、会话、附件、PRD 与分享产物均写入**当前工作区**，不得修改程序安装目录源码或 `portal/shell.js`。
+
+## 2. 统一无限画布创建与迭代
+
+- 所有新建页面统一使用无限画布：`targetDevice: "canvas"`、`pageMode: "infinite-canvas"`。内部画板可按需求选用手机 H5（`390×844` / `412×915`）、桌面 Web（`1440×900`）、自定义尺寸或混合展示；**不要**复制旧版 `mobile-frame` / `web-frame` / `canvas-frame`，也**不要**复制编辑器运行文件。
+- 优先使用工具一步完成建页与双配置同步（避免手改大型配置文件）：
+  - 新建页面：`node {app}/tools/prota-page.mjs init-canvas --project <projectId> --page <pageId> --name "<页面名>"`
+  - 迭代版本：`node {app}/tools/prota-page.mjs iterate --project <projectId> --page <pageId>`
+  - 同步元数据：`node {app}/tools/prota-page.mjs sync`
+- 无限画布布局、`edges` 连线与画板状态契约速查：`{app / "src/templates/infinite-canvas/AGENT-SPEC.md"}`（无需通读长篇 `README.md`）。
+- 业务画板位于本版本 `boards/{{board_id}}/{{index.html,styles.css,app.js}}`，保持自包含、离线可运行、无跨版本引用，并在 `app.js` 中挂载 `window.ProtaBoardState`（`version: 1, capture(), restore(data)`）。
+- 既有 `mobile` / `web` / `canvas-frame` 历史页面沿用原方式迭代，不批量改写。
+
+## 3. 设计自由度与原型品质
+
+- **未指定模板/风格时，禁止读取、浏览或套用任何设计系统模板或 Web 框架模板，也不要机械模仿无关历史页面**；充分发挥模型自身的审美构图、色彩排版与交互工程能力。
+- 交付真实可操作的高完成度原型：完整交互闭环（筛选/搜索/切换/弹窗/抽屉/表单校验/状态联动）、贴近真实业务的丰富中文演示数据、清晰层级与细腻微交互，拒绝占位符与死按钮。
+- 避免不必要的解释性副标题与冗长引导语，让布局与交互自解释（精简的是废话，不是削减功能与质感）。
+
+## 4. 人工文案修改保护
+
+- `data/user-edits.sqlite3` 与 `data/user-edit-assets/` 是长期恢复材料，禁止改写、删除或清理。
+- 修改已有画板或布局时保留无关节点、稳定 ID 与用户未要求改动的文案。
+"""
+
+
+def sync_workspace_agents_guidance(root, app_root=None):
+    root = Path(root)
+    target = root / 'AGENTS.md'
+    desired = build_workspace_agents_guidance(app_root)
+    try:
+        if target.is_file():
+            existing = target.read_text(encoding='utf-8')
+            is_managed = WORKSPACE_AGENTS_MARKER in existing or '## 当前工作区运行上下文' in existing
+            if not is_managed or existing == desired:
+                return False
+        temporary = target.with_name(target.name + '.tmp')
+        temporary.write_text(desired, encoding='utf-8')
+        os.replace(temporary, target)
+        return True
+    except OSError:
+        return False
+
+
 def write_metadata_snapshot(root, data):
     """Keep both workspace metadata representations in sync without editing app code."""
     atomic_json(root / 'data/projects.snapshot.json', data)
@@ -143,22 +203,48 @@ def write_metadata_snapshot(root, data):
     destination.write_text('// Prota workspace metadata snapshot; application code stays in the installation.\nconst defaultData = ' + payload + ';\nif (typeof window !== "undefined") window.__PROTA_WORKSPACE_DATA__ = defaultData;\n', encoding='utf-8')
 
 
+MAC_DIRECTORY_PICKER = """
+ObjC.import('AppKit');
+const app = $.NSApplication.sharedApplication;
+app.setActivationPolicy($.NSApplicationActivationPolicyRegular);
+const panel = $.NSOpenPanel.openPanel;
+panel.message = '选择 Prota 项目存放位置';
+panel.prompt = '选择';
+panel.canChooseFiles = false;
+panel.canChooseDirectories = true;
+panel.canCreateDirectories = true;
+panel.allowsMultipleSelection = false;
+app.activateIgnoringOtherApps(true);
+if (panel.runModal === $.NSModalResponseOK) ObjC.unwrap(panel.URL.path);
+"""
+_picker_lock = threading.Lock()
+
+
 def native_directory():
-    if sys.platform == 'darwin':
-        result = subprocess.run(['osascript', '-e', 'POSIX path of (choose folder with prompt "选择 Prota 项目存放位置")'], capture_output=True, text=True)
-    elif sys.platform == 'win32':
-        result = subprocess.run(['powershell', '-NoProfile', '-STA', '-Command',
-            'Add-Type -AssemblyName System.Windows.Forms; $picker=New-Object System.Windows.Forms.FolderBrowserDialog; if($picker.ShowDialog() -eq "OK"){$picker.SelectedPath}'], capture_output=True, text=True, creationflags=subprocess.CREATE_NO_WINDOW)
-    else:
-        try:
-            result = subprocess.run(['zenity', '--file-selection', '--directory', '--title=选择 Prota 项目存放位置'], capture_output=True, text=True)
-        except FileNotFoundError:
-            raise ValueError('此环境没有系统文件夹选择器，请输入这台电脑上的文件夹完整路径。')
+    if not _picker_lock.acquire(blocking=False):
+        raise ValueError('文件夹选择器已打开。')
+    try:
+        options = {'capture_output': True, 'encoding': 'utf-8', 'timeout': 120}
+        if sys.platform == 'darwin':
+            # Open the panel in this process, without Apple Events to another app.
+            result = subprocess.run(['/usr/bin/osascript', '-l', 'JavaScript', '-e', MAC_DIRECTORY_PICKER], **options)
+        elif sys.platform == 'win32':
+            result = subprocess.run(['powershell', '-NoProfile', '-STA', '-Command',
+                '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $picker=New-Object System.Windows.Forms.FolderBrowserDialog; if($picker.ShowDialog() -eq "OK"){$picker.SelectedPath}'], creationflags=subprocess.CREATE_NO_WINDOW, **options)
+        else:
+            result = subprocess.run(['zenity', '--file-selection', '--directory', '--title=选择 Prota 项目存放位置'], **options)
+    except FileNotFoundError:
+        raise ValueError('此环境没有系统文件夹选择器，请输入文件夹完整路径。') from None
+    except subprocess.TimeoutExpired:
+        raise ValueError('文件夹选择超时，请重试或输入完整路径。') from None
+    finally:
+        _picker_lock.release()
     if result.returncode != 0:
-        if '-128' in result.stderr or result.returncode == 1:
+        if sys.platform not in {'darwin', 'win32'} and result.returncode == 1 and not result.stderr.strip():
             return None
+        print(f'Workspace folder picker failed ({result.returncode}): {result.stderr.strip()}', file=sys.stderr)
         raise ValueError('无法打开系统文件夹选择器，请输入文件夹完整路径。')
-    return result.stdout.strip() or None
+    return result.stdout.removesuffix('\n') or None
 
 
 def check_target(value, mode, source):
@@ -206,6 +292,8 @@ def asset_files(source):
 
 
 def plan(value, mode):
+    if os.environ.get('READIFY_WORKSPACE'):
+        raise ValueError('当前存储位置由 READIFY_WORKSPACE 指定。请移除该环境变量并重启 Prota，再从设置更改位置。')
     # Changing location never copies current assets. Reuse a valid workspace,
     # or initialize a blank one; let the normal target checks reject conflicts.
     if mode == 'switch':
@@ -292,11 +380,22 @@ def _run(job):
                 for index, (file, relative, _) in enumerate(files):
                     destination = stage / relative
                     destination.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(file, destination)
+                    if relative.as_posix() == 'data/user-edits.sqlite3':
+                        import sqlite3
+                        with closing(sqlite3.connect(f'{file.as_uri()}?mode=ro', uri=True)) as source_db, closing(sqlite3.connect(destination)) as target_db:
+                            source_db.backup(target_db)
+                        destination.chmod(0o600)
+                    else:
+                        shutil.copy2(file, destination)
                     _job['completed'] = index + 1
                 _job.update(phase='校验', completed=0)
                 for index, (file, relative, _) in enumerate(files):
-                    if digest(file) != digest(stage / relative):
+                    if relative.as_posix() == 'data/user-edits.sqlite3':
+                        import sqlite3
+                        with closing(sqlite3.connect(f'{file.as_uri()}?mode=ro', uri=True)) as source_db, closing(sqlite3.connect(stage / relative)) as target_db:
+                            if list(source_db.iterdump()) != list(target_db.iterdump()) or target_db.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
+                                raise ValueError('人工修改账本复制校验失败')
+                    elif digest(file) != digest(stage / relative):
                         raise ValueError(f'文件校验失败：{relative}')
                     _job['completed'] = index + 1
             else:
@@ -306,9 +405,7 @@ def _run(job):
             identity = str(uuid.uuid4())
             atomic_json(stage / 'workspace.json', {'id': identity, 'formatVersion': 1, 'createdAt': time.time()})
             # Workspace-local guidance, never instruct generators to edit app source.
-            guidance = (APP_ROOT / 'AGENTS.md').read_text(encoding='utf-8') if (APP_ROOT / 'AGENTS.md').is_file() else '# Prota 工作区\n页面目录：src/pages/{project_id}/{page_id}/{version}/。\n'
-            guidance += f'\n\n## 当前工作区运行上下文\n程序安装目录：{APP_ROOT}\n内置模板源：{APP_ROOT / "src/templates"}\n项目资产写入当前工作区；同步本工作区 data/projects.json 与本工作区 portal/shell.js 的 defaultData；不修改程序安装目录的 portal/shell.js。\n'
-            (stage / 'AGENTS.md').write_text(guidance, encoding='utf-8')
+            (stage / 'AGENTS.md').write_text(build_workspace_agents_guidance(APP_ROOT), encoding='utf-8')
             # Recheck after copying as well: the destination may have been
             # populated since the user confirmed the initial plan.
             check_target(str(target), job['mode'], source)

@@ -26,6 +26,27 @@ try{
  await page.waitForFunction(()=>window.protaCanvas.getState().edges.length===1);
  const edge=await page.evaluate(()=>window.protaCanvas.getState().edges[0]);assert.equal(edge.fromAnchor.selector,'#next');assert.equal(edge.toAnchor.selector,'#next');
  await page.waitForFunction(()=>window.protaCanvas.connections.getRoutes().length===1);console.log('PASS drag control to control with persisted DOM anchors');
+
+ // Dropping a control connector on blank canvas opens the shared picker without a write.
+ await page.getByRole('button',{name:'连线工具',exact:true}).click();
+ const origin=await frame('a').locator('#next').boundingBox();
+ await page.mouse.move(origin.x+origin.width-4,origin.y+origin.height/2);await page.mouse.down();
+ await page.mouse.move(740,780,{steps:12});await page.mouse.up();
+ await page.getByRole('menu',{name:'插入图形'}).waitFor({state:'visible'});
+ assert.equal(await page.evaluate(()=>window.protaCanvas.getState().edges.length),1,'picker does not write before choosing');
+ await page.keyboard.press('Escape');assert.equal(await page.evaluate(()=>window.protaCanvas.getState().edges.length),1);
+ await page.getByRole('button',{name:'连线工具',exact:true}).click();
+ await page.mouse.move(origin.x+origin.width-4,origin.y+origin.height/2);await page.mouse.down();await page.mouse.move(740,780,{steps:12});await page.mouse.up();
+ await page.getByRole('menu',{name:'插入图形'}).waitFor({state:'visible'});
+ await page.waitForTimeout(220);
+ assert.ok(await page.locator('#flow-shape-picker').evaluate(el=>Number(getComputedStyle(el).opacity)>.9),'picker is visibly painted');
+ await page.screenshot({path:'/tmp/prota-control-shape-picker.png'});
+ await page.locator('#flow-shape-picker button[data-shape=process]').click();
+ await page.waitForFunction(()=>window.protaCanvas.getState().edges.length===2);
+ const created=await page.evaluate(()=>window.protaCanvas.getState().edges[1]);assert.equal(created.fromAnchor.selector,'#next');
+ await page.waitForFunction(id=>window.protaCanvas.connections.getRoutes().find(r=>r.id===id)?.points.length,created.id);
+ await page.keyboard.press('ControlOrMeta+z');await page.waitForFunction(()=>window.protaCanvas.getState().edges.length===1);
+ console.log('PASS control to blank opens picker; Escape is clean; shape plus anchored edge commits as one undo');
  await page.keyboard.press('Escape');await page.locator('.node[data-id=a]').dblclick({position:{x:15,y:15}});await frame('a').locator('#switch').click();
  await page.waitForFunction(()=>window.protaCanvas.connections.getRoutes().length===0);assert.equal(await page.locator('.connection').count(),0);assert.equal(await page.evaluate(()=>window.protaCanvas.getState().edges.length),1);console.log('PASS page changes hide edge even when new page reuses control ID and text');
  await frame('a').locator('#switch').click();await page.waitForFunction(()=>window.protaCanvas.connections.getRoutes().length===1);

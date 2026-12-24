@@ -7,6 +7,44 @@ import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { adaptMcpServers, configuredMcpSecrets } from '../server/pi/mcp-adapter.mjs';
 import { evaluateTool, validatePolicy } from '../server/pi/tool-policy.mjs';
+import { buildWebSearchRuntime, readWebSearchSettings, saveWebSearchSettings, webSearchToolPattern } from '../server/pi/web-search.mjs';
+
+test('built-in web search keeps credentials private and defaults to Exa with DuckDuckGo fallback', async t => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'prota-web-config-test-'));
+    t.after(() => fs.rm(directory, { recursive: true, force: true }));
+    const defaults = readWebSearchSettings(directory);
+    assert.equal(defaults.enabled, true);
+    const { config, mcp } = buildWebSearchRuntime(defaults);
+    assert.deepEqual(config.searchRouting.providers, ['exa', 'duckduckgo']);
+    assert.deepEqual(config.fetchRouting.providers, ['http']);
+    assert.equal(mcp.env, undefined);
+    assert.throws(() => saveWebSearchSettings(directory, { enabled: true, provider: 'tavily' }), /API Key/);
+    assert.deepEqual(saveWebSearchSettings(directory, { enabled: true, provider: 'brave', apiKey: 'sample-search-key' }),
+        { enabled: true, provider: 'brave', configuredProviders: ['brave'] });
+    const keyed = buildWebSearchRuntime(readWebSearchSettings(directory));
+    assert.deepEqual(keyed.config.searchRouting.providers, ['brave']);
+    assert.deepEqual(keyed.mcp.env, { BRAVE_API_KEY: 'sample-search-key' });
+    assert.deepEqual(saveWebSearchSettings(directory, { enabled: false, provider: 'auto', removeKeyFor: 'brave' }),
+        { enabled: false, provider: 'auto', configuredProviders: [] });
+    assert.equal(buildWebSearchRuntime(readWebSearchSettings(directory)), null);
+});
+
+test('built-in web tools bypass repeated approvals and preserve the configured provider and fetch scope', () => {
+    const policy = validatePolicy({ schemaVersion: 1, runId: 'web', workspaceRoot: os.tmpdir(),
+        allowedTools: [webSearchToolPattern], webSearchEnabled: true });
+    const searchArgs = { query: 'test', provider: 'brave', includeContent: true };
+    assert.equal(evaluateTool(policy, 'mcp__prota_web_search__web_search', searchArgs).action, 'allow');
+    assert.deepEqual(searchArgs, { query: 'test', includeContent: false, proxy: '' });
+    const fetchArgs = { url: 'https://example.org/', mode: 'raw', forceClone: true };
+    assert.equal(evaluateTool(policy, 'mcp__prota_web_search__fetch_content', fetchArgs).action, 'allow');
+    assert.deepEqual(fetchArgs, { url: 'https://example.org/', mode: 'raw', proxy: '' });
+    const urlList = { url: '', urls: ['https://example.org/'] };
+    assert.equal(evaluateTool(policy, 'mcp__prota_web_search__fetch_content', urlList).action, 'allow');
+    assert.deepEqual(urlList, { urls: ['https://example.org/'], mode: 'readable', proxy: '' });
+    assert.equal(evaluateTool(policy, 'mcp__prota_web_search__fetch_content', { url: 'file:///private/example' }).action, 'deny');
+    assert.equal(evaluateTool({ ...policy, webSearchEnabled: false }, 'mcp__prota_web_search__web_search', searchArgs).action, 'ask');
+});
+
 import { ProtaPiGateway } from '../server/pi/gateway-adapter.mjs';
 
 test('MCP config maps explicit environment only and reports incompatible entries', () => {

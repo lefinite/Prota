@@ -45,9 +45,10 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 sleep 1
-open "http://localhost:8080/portal/index.html"
+PORTAL_URL="${READIFY_PORTAL_URL:-http://localhost:8080/portal/index.html}"
+open "$PORTAL_URL"
 
-echo "✅ Readify Portal is now open at http://localhost:8080"
+echo "✅ Readify Portal is now open at $PORTAL_URL"
 echo "🤖 Agent Gateway is running at http://localhost:8081"
 echo "⚠️  Keep this terminal window open while using bridge and agent features."
 

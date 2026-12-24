@@ -2,7 +2,7 @@
 name: generate-business-prd
 description: Generate Chinese business-focused AI-ready PRDs for prototype demos by synthesizing user prompts, demo annotations, source code, DOM evidence, and raw per-feature screenshots. Use when the user asks for 新框架 PRD, 业务 PRD, 结构化 PRD, AI-Ready PRD, 图文 PRD, 基于标注和源码生成 PRD, or /generate-prd.
 metadata:
-  version: "1.2"
+  version: "1.3"
 ---
 # 生成业务型 AI-Ready PRD
 
@@ -243,6 +243,21 @@ npm --prefix .claude/skills/generate-prd run capture:evidence -- \
 - 源码引用只在能减少歧义时使用。优先输出产品规则，而不是代码讲解。
 - 没有内容的可选小节直接省略。
 
+#### 中文表达
+
+参考 [Tech-Doc-Style-Chinese](https://github.com/Fenng/Tech-Doc-Style-Chinese)，按产品、设计和研发日常讨论需求的方式写正文。
+
+- 开头直接交代业务对象和变化。规则用常见动词写明谁在什么情况下做什么，以及会发生什么。主语明确时可以省略，简单规则直接写结果。条件多时先写适用条件，再写处理和例外，避免每条都套同一个句式。
+- 去掉没有新增信息的铺垫、宣传语和收尾，例如「值得注意的是」「进一步提升用户体验」「形成闭环」。遇到「进行……操作」「实现……能力」这类写法，优先换成具体动作。按语义判断，保留能区分状态、优先级或版本差异的对照。
+- 同一业务概念用同一个名称，优先沿用用户和产品已有的叫法。润色时保留条件、顺序、限制、例外和确定程度。「可以」「默认」「通常」「必须」各有含义，按证据使用。影响实现的未决事项仍放在「待确认」。更新已有 PRD 时，沿用原文的产品术语，只校改本次改动的正文。
+- 正文使用中文全角标点，引用使用「」。中文与必要的英文词、数字之间留空格，例如「保留 7 天」。保留逐字引用、产品专名的拼写，以及字段名、链接目标、图片路径、代码和 Mermaid 语法。Markdown 段落保持一段一行。
+
+改写示例，仅用于说明表达方式：
+
+- 「系统将对上一次的音量设置进行持久化处理，以提升使用体验」→「下次打开阅读器时，沿用上次设置的音量。」
+- 「在朗读结束的场景下，系统将实现背景乐的联动停止」→「朗读结束后，背景乐也停止。」
+- 「导出预计在 5 分钟内完成」可保留原句。「预计」说明耗时尚无保证。
+
 ### 6. 自主判断并生成流程图
 
 流程图按需提供。只有分支、回退、互斥、状态迁移或多方协作关系用简短文字难以说清，且图能明显减少阅读量时，才生成 Mermaid 图。是否配图由 AI 判断，不按步骤数、状态数或角色数自动触发。
@@ -264,7 +279,7 @@ npm --prefix .claude/skills/generate-prd run capture:evidence -- \
 
 ### 7. 质量门禁
 
-交付前必须检查：
+交付前通读本次生成或改动的正文，按「中文表达」校稿。读到套话时先找出它承载的业务动作，删改后再对照用户要求和有效证据，确认适用条件、例外、限制和确定程度仍然准确。然后检查：
 
 - `src/pages/{project_id}/{page_id}/docs/{需求名称}.md` 已存在，且文件名与一级标题使用具体需求名称。
 - `## 2. 详细功能需求` 中每个用例都有真实匹配截图，或有明确截图失败说明。

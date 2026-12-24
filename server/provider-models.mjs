@@ -36,12 +36,17 @@ export async function discoverProviderModels(config, preset = {}, fetchImpl = fe
     try {
         const endpoints = modelEndpoints(config, preset);
         const headers = { Accept: 'application/json' };
+        const hostname = new URL(config.baseURL).hostname;
+        const gemini = config.apiType === 'google-generative-ai';
         if (config.apiType === 'anthropic-messages') {
             headers['x-api-key'] = config.apiKey;
             headers['anthropic-version'] = '2023-06-01';
         }
-        if (new URL(config.baseURL).hostname !== 'api.anthropic.com') headers.Authorization = `Bearer ${config.apiKey}`;
-        if (/(^|\.)xiaomimimo\.com$/.test(new URL(config.baseURL).hostname)) {
+        if (gemini) headers['x-goog-api-key'] = config.apiKey;
+        if (hostname !== 'api.anthropic.com' && !(gemini && hostname === 'generativelanguage.googleapis.com')) {
+            headers.Authorization = `Bearer ${config.apiKey}`;
+        }
+        if (/(^|\.)xiaomimimo\.com$/.test(hostname)) {
             headers['api-key'] = config.apiKey;
             delete headers.Authorization;
             delete headers['x-api-key'];
@@ -65,19 +70,24 @@ export async function discoverProviderModels(config, preset = {}, fetchImpl = fe
                 const entries = Array.isArray(body) ? body : body?.data ?? body?.models;
                 if (!Array.isArray(entries)) return fail('接口返回格式不支持模型列表，请手动输入模型 ID');
                 for (const entry of entries) {
+                    if (gemini && Array.isArray(entry?.supportedGenerationMethods) && !entry.supportedGenerationMethods.includes('generateContent')) continue;
                     const id = typeof entry === 'string' ? entry : entry?.id || entry?.name || entry?.model;
-                    if (typeof id === 'string' && id.trim()) models.add(id.trim());
+                    if (typeof id !== 'string' || !id.trim()) continue;
+                    const modelId = gemini ? id.trim().replace(/^models\//, '') : id.trim();
+                    if (modelId) models.add(modelId);
                 }
-                if (!body.has_more) return {
+                const nextPageToken = gemini && typeof body.nextPageToken === 'string' ? body.nextPageToken : '';
+                if (!body.has_more && !nextPageToken) return {
                     ok: true, models: [...models].sort((a, b) => a.localeCompare(b)),
                     endpoint, fetchedAt: new Date().toISOString(), httpStatus: response.status,
                     latencyMs: Date.now() - startedAt,
                     message: models.size ? `已从服务商获取 ${models.size} 个模型` : '接口未返回可用模型，请检查账号权限或手动输入模型 ID'
                 };
-                if (!body.last_id || cursors.has(body.last_id)) return fail('模型列表分页异常，请稍后重试');
-                cursors.add(body.last_id);
+                const cursor = nextPageToken || body.last_id;
+                if (!cursor || cursors.has(cursor)) return fail('模型列表分页异常，请稍后重试');
+                cursors.add(cursor);
                 const url = new URL(endpoint);
-                url.searchParams.set('after_id', body.last_id);
+                url.searchParams.set(nextPageToken ? 'pageToken' : 'after_id', cursor);
                 next = url.href;
             }
             if (models.size) return fail('模型列表分页超过上限，请缩小服务商模型范围');

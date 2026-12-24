@@ -22,6 +22,29 @@ from copy import deepcopy
 PORT = int(os.environ.get('READIFY_PORT', '8080'))
 PUBLIC_DOMAIN = "prota.example.com"
 
+
+def _configured_local_hosts():
+    hosts = {'localhost', '127.0.0.1', '::1'}
+    portal_url = os.environ.get('READIFY_PORTAL_URL', '').strip()
+    if not portal_url:
+        env_path = Path(__file__).resolve().parents[1] / '.env'
+        try:
+            for line in env_path.read_text(encoding='utf-8').splitlines():
+                stripped = line.strip()
+                if stripped.startswith('READIFY_PORTAL_URL='):
+                    portal_url = stripped.split('=', 1)[1].strip().strip('"\'')
+                    break
+        except OSError:
+            pass
+    if portal_url:
+        try:
+            hostname = (urllib.parse.urlsplit(portal_url).hostname or '').strip('[]').lower()
+            if hostname:
+                hosts.add(hostname)
+        except ValueError:
+            pass
+    return hosts
+
 def load_settings():
     root = get_project_root()
     settings_path = os.path.join(root, 'data', 'settings.json')
@@ -98,13 +121,17 @@ def normalize_agent_provider_config(data):
         provider_id = str(raw.get('id', '')).strip()[:200]
         if not provider_id:
             continue
+        enabled_models = {'enabledModels': list(dict.fromkeys(v.strip()[:300] for v in raw['enabledModels'][:500] if isinstance(v, str) and v.strip()))} if isinstance(raw.get('enabledModels'), list) else {}
         if provider_id == 'integration:magpie' or raw.get('adapter') == 'magpie':
             if magpie_seen:
                 continue
             magpie_seen = True
+            pinned_model_id = raw.get('pinnedModelId')
+            pinned_model = {'pinnedModelId': pinned_model_id.strip()[:500]} if isinstance(pinned_model_id, str) and pinned_model_id.strip() else {}
             providers.append({'id': 'integration:magpie', 'kind': 'integration', 'adapter': 'magpie',
                               'label': 'Magpie', 'presetId': None, 'apiType': 'openai-responses',
-                              'model': '', 'baseURL': '', 'apiKey': '', 'sdkOptions': {}, 'models': [], 'endpointCandidates': []})
+                              'model': '', 'baseURL': '', 'apiKey': '', 'sdkOptions': {}, 'models': [], 'endpointCandidates': [],
+                              **enabled_models, **pinned_model})
             continue
         if raw.get('kind') not in (None, 'provider') or raw.get('adapter') not in (None, ''):
             raise ValueError('Invalid provider kind or adapter')
@@ -117,10 +144,20 @@ def normalize_agent_provider_config(data):
             sdk_options['permissionMode'] = 'default'
         raw_models = raw.get('models', [])
         raw_endpoints = raw.get('endpointCandidates', [])
+        raw_model_options = raw.get('modelOptionsById')
+        model_options = {}
+        if isinstance(raw_model_options, dict):
+            for model_id, values in list(raw_model_options.items())[:500]:
+                model_id = model_id.strip()[:300]
+                normalized = normalize_model_capabilities(values)
+                if model_id and normalized:
+                    model_options[model_id] = normalized
         providers.append({
+            **enabled_models,
+            **({'modelOptionsById': model_options} if model_options else {}),
             'id': provider_id,
             'label': str(raw.get('label', '')).strip()[:200],
-            'presetId': str(raw.get('presetId', '')).strip()[:200] or None,
+            'presetId': str(raw.get('presetId') or '').strip()[:200] or None,
             'apiType': str(raw.get('apiType', 'anthropic-messages')).strip()[:100],
             'model': str(raw.get('model', '')).strip()[:300],
             'baseURL': str(raw.get('baseURL', '')).strip()[:2000],
@@ -151,6 +188,7 @@ def normalize_agent_provider_config(data):
 
     return {
         'schemaVersion': 2,
+        'defaultPermissionMode': data.get('defaultPermissionMode') if data.get('defaultPermissionMode') in ('default', 'acceptEdits', 'dontAsk', 'bypassPermissions') else None,
         'providers': providers,
         'activeProviderId': active_provider_id,
         'selectedProviderId': selected_provider_id
@@ -198,367 +236,20 @@ def normalize_safe_segment(value):
     return re.sub(r'[^a-zA-Z0-9_\-]', '', str(value or '')).strip()
 
 
-def replace_copy_text_in_file(file_path, original_text, next_text):
-    with open(file_path, 'r', encoding='utf-8') as f:
-        content = f.read()
-
-    candidates = [original_text]
-    if '\n' not in original_text:
-        candidates.extend([
-            original_text.replace(' ', ''),
-            original_text.replace(' ', '\\n'),
-            original_text.replace(' ', '\\\\n')
-        ])
-
-    escaped_original = json.dumps(original_text, ensure_ascii=False)[1:-1]
-    escaped_next = json.dumps(next_text, ensure_ascii=False)[1:-1]
-    if escaped_original != original_text:
-        candidates.append(escaped_original)
-
-    seen = set()
-    unique_candidates = []
-    for candidate in candidates:
-        if candidate and candidate not in seen:
-            seen.add(candidate)
-            unique_candidates.append(candidate)
-
-    matches = []
-    for candidate in unique_candidates:
-        count = content.count(candidate)
-        if count:
-            matches.append((candidate, count))
-
-    total_matches = sum(count for _, count in matches)
-    if total_matches == 0:
-        return {'status': 'missing', 'count': 0}
-
-    next_content = content
-    replaced_count = 0
-    for matched_text, count in matches:
-        replacement = escaped_next if matched_text == escaped_original else next_text
-        next_content = next_content.replace(matched_text, replacement)
-        replaced_count += count
-
-    if next_content == content:
-        return {'status': 'missing', 'count': 0}
-
-    with open(file_path, 'w', encoding='utf-8') as f:
-        f.write(next_content)
-
-    return {'status': 'updated', 'count': replaced_count}
-
-
-def replace_copy_html_snippet_in_file(file_path, html_snippet, original_text, next_text):
-    if not html_snippet or not original_text:
-        return {'status': 'missing', 'count': 0}
-
-    with open(file_path, 'r', encoding='utf-8') as f:
-        content = f.read()
-
-    snippets = [html_snippet]
-    stripped = html_snippet.strip()
-    if stripped != html_snippet:
-        snippets.append(stripped)
-
-    decoded_original = html.unescape(original_text)
-    escaped_original = html.escape(decoded_original, quote=False)
-    escaped_next = html.escape(next_text, quote=False)
-
-    for snippet in snippets:
-        if not snippet or snippet not in content:
-            continue
-        next_snippet = snippet
-        replacements = [
-            (original_text, next_text),
-            (decoded_original, next_text),
-            (escaped_original, escaped_next)
-        ]
-        changed = False
-        for source, target in replacements:
-            if source and source in next_snippet:
-                next_snippet = next_snippet.replace(source, target, 1)
-                changed = True
-                break
-        if not changed or next_snippet == snippet:
-            continue
-        next_content = content.replace(snippet, next_snippet, 1)
-        with open(file_path, 'w', encoding='utf-8') as f:
-            f.write(next_content)
-        return {'status': 'updated', 'count': 1, 'strategy': 'htmlSnippet'}
-
-    return {'status': 'missing', 'count': 0}
-
-
-def normalize_visible_text(value):
-    return re.sub(r'\s+', ' ', html.unescape(re.sub(r'<[^>]+>', '', str(value or '')))).strip()
-
-
-def parse_simple_selector(selector):
-    raw = str(selector or '').split('>')[-1].strip()
-    raw = re.sub(r':nth-of-type\(\d+\)', '', raw)
-    if not raw:
-        return {}
-    if raw.startswith('#'):
-        return {'id': raw[1:]}
-    tag_match = re.match(r'^([a-zA-Z][\w-]*)', raw)
-    tag = tag_match.group(1).lower() if tag_match else ''
-    id_match = re.search(r'#([\w\-\\]+)', raw)
-    classes = [item.replace('\\', '') for item in re.findall(r'\.([\w\-\\]+)', raw)]
-    return {
-        'tag': tag,
-        'id': id_match.group(1).replace('\\', '') if id_match else '',
-        'classes': classes
-    }
-
-
-def tag_attrs_match(attrs, parsed):
-    if parsed.get('id'):
-        id_match = re.search(r'\bid\s*=\s*["\']([^"\']+)["\']', attrs)
-        if not id_match or id_match.group(1) != parsed['id']:
-            return False
-    classes = parsed.get('classes') or []
-    if classes:
-        class_match = re.search(r'\bclass\s*=\s*["\']([^"\']+)["\']', attrs)
-        if not class_match:
-            return False
-        source_classes = set(class_match.group(1).split())
-        if not all(cls in source_classes for cls in classes):
-            return False
-    return True
-
-
-def replace_copy_selector_in_file(file_path, selector, original_text, next_text):
-    parsed = parse_simple_selector(selector)
-    if not parsed or not (parsed.get('id') or parsed.get('classes')):
-        return {'status': 'missing', 'count': 0}
-
-    with open(file_path, 'r', encoding='utf-8') as f:
-        content = f.read()
-
-    tag = parsed.get('tag') or r'[a-zA-Z][\w-]*'
-    pattern = re.compile(
-        rf'<(?P<tag>{tag})(?P<attrs>[^>]*)>(?P<body>.*?)</(?P=tag)>',
-        re.DOTALL | re.IGNORECASE
-    )
-    matches = []
-    normalized_original = normalize_visible_text(original_text)
-    for match in pattern.finditer(content):
-        attrs = match.group('attrs') or ''
-        if not tag_attrs_match(attrs, parsed):
-            continue
-        body = match.group('body')
-        if normalized_original and normalize_visible_text(body) != normalized_original:
-            continue
-        matches.append(match)
-
-    if not matches:
-        return {'status': 'missing', 'count': 0}
-
-    escaped_next = html.escape(next_text, quote=False)
-    next_content_parts = []
-    cursor = 0
-    replaced_count = 0
-    for match in matches:
-        body = match.group('body')
-        if '<' in body and normalize_visible_text(body) != normalize_visible_text(original_text):
-            continue
-        next_content_parts.append(content[cursor:match.start('body')])
-        next_content_parts.append(escaped_next)
-        cursor = match.end('body')
-        replaced_count += 1
-
-    if not replaced_count:
-        return {'status': 'missing', 'count': 0}
-
-    next_content_parts.append(content[cursor:])
-    next_content = ''.join(next_content_parts)
-    with open(file_path, 'w', encoding='utf-8') as f:
-        f.write(next_content)
-    return {'status': 'updated', 'count': replaced_count, 'strategy': 'selector'}
-
-
-def upsert_copy_patch(version_dir, selector, next_text):
-    if not selector or not next_text:
-        return None
-
-    app_path = os.path.join(version_dir, 'app.js')
-    if os.path.isfile(app_path):
-        with open(app_path, 'r', encoding='utf-8') as f:
-            content = f.read()
-    else:
-        content = ''
-
-    start_marker = '/* READIFY_COPY_PATCHES_START */'
-    end_marker = '/* READIFY_COPY_PATCHES_END */'
-    patches = []
-    marker_pattern = re.compile(
-        re.escape(start_marker) + r'\n(?P<body>.*?)\n' + re.escape(end_marker),
-        re.DOTALL
-    )
-    match = marker_pattern.search(content)
-    if match:
-        body = match.group('body')
-        json_match = re.search(r'const patches = (?P<json>\[.*?\]);', body, re.DOTALL)
-        if json_match:
-            try:
-                parsed = json.loads(json_match.group('json'))
-                if isinstance(parsed, list):
-                    patches = parsed
-            except Exception:
-                patches = []
-
-    next_patch = {'selector': selector, 'text': next_text}
-    replaced = False
-    for index, patch in enumerate(patches):
-        if isinstance(patch, dict) and patch.get('selector') == selector:
-            patches[index] = next_patch
-            replaced = True
-            break
-    if not replaced:
-        patches.append(next_patch)
-
-    patches_json = json.dumps(patches, ensure_ascii=False, indent=2)
-    block = f"""{start_marker}
-(() => {{
-  const patches = {patches_json};
-  const applyReadifyCopyPatches = () => {{
-    patches.forEach((patch) => {{
-      const target = document.querySelector(patch.selector);
-      if (target && target.textContent !== patch.text) {{
-        target.textContent = patch.text;
-      }}
-    }});
-  }};
-  if (document.readyState === "loading") {{
-    document.addEventListener("DOMContentLoaded", applyReadifyCopyPatches);
-  }} else {{
-    applyReadifyCopyPatches();
-  }}
-  window.addEventListener("load", applyReadifyCopyPatches);
-  setTimeout(applyReadifyCopyPatches, 0);
-  setTimeout(applyReadifyCopyPatches, 120);
-  setTimeout(applyReadifyCopyPatches, 600);
-  if (document.body) {{
-    new MutationObserver(applyReadifyCopyPatches).observe(document.body, {{
-      childList: true,
-      subtree: true,
-      characterData: true
-    }});
-  }}
-}})();
-{end_marker}"""
-
-    if match:
-        next_content = marker_pattern.sub(block, content)
-    else:
-        next_content = content.rstrip() + '\n\n' + block + '\n'
-
-    with open(app_path, 'w', encoding='utf-8') as f:
-        f.write(next_content)
-
-    return os.path.relpath(app_path, get_project_root())
-
-
 def apply_copy_edits(project_id, page_id, version, changes):
-    root = get_project_root()
-    safe_project_id = normalize_safe_segment(project_id)
-    safe_page_id = normalize_safe_segment(page_id)
-    safe_version = normalize_safe_segment(version)
-    if not safe_project_id or not safe_page_id or not safe_version:
-        raise ValueError('Invalid projectId, pageId, or version')
-
-    version_dir = os.path.join(root, 'src', 'pages', safe_project_id, safe_page_id, safe_version)
-    if not os.path.isdir(version_dir):
-        raise FileNotFoundError(f'Version directory not found: src/pages/{safe_project_id}/{safe_page_id}/{safe_version}')
-
-    ordered_files = []
-    for filename in ('app.js', 'index.html', 'styles.css'):
-        file_path = os.path.join(version_dir, filename)
-        if os.path.isfile(file_path):
-            ordered_files.append(file_path)
-    for filename in os.listdir(version_dir):
-        if not filename.endswith(('.js', '.html', '.css', '.json')):
-            continue
-        file_path = os.path.join(version_dir, filename)
-        if os.path.isfile(file_path) and file_path not in ordered_files:
-            ordered_files.append(file_path)
-
-    results = []
-    for index, change in enumerate(changes):
-        original_text = str(change.get('originalText') or '').strip()
-        next_text = str(change.get('nextText') or '').strip()
-        selector = str(change.get('selector') or '').strip()
-        html_snippet = str(change.get('htmlSnippet') or '').strip()
-        if not original_text or not next_text or original_text == next_text:
-            results.append({
-                'index': index,
-                'status': 'skipped',
-                'reason': 'empty_or_unchanged',
-                'originalText': original_text,
-                'nextText': next_text
-            })
-            continue
-
-        per_file = []
-        updated = None
-        updated_count = 0
-        for file_path in ordered_files:
-            outcome = replace_copy_html_snippet_in_file(file_path, html_snippet, original_text, next_text)
-            rel_path = os.path.relpath(file_path, root)
-            if outcome['status'] == 'updated':
-                updated = rel_path
-                updated_count = outcome.get('count', 1)
-                per_file.append({'file': rel_path, **outcome})
-                break
-
-            outcome = replace_copy_selector_in_file(file_path, selector, original_text, next_text)
-            if outcome['status'] == 'updated':
-                updated = rel_path
-                updated_count = outcome.get('count', 1)
-                per_file.append({'file': rel_path, **outcome})
-                break
-
-            outcome = replace_copy_text_in_file(file_path, original_text, next_text)
-            if outcome['status'] == 'updated':
-                updated = rel_path
-                updated_count = outcome.get('count', 1)
-                per_file.append({'file': rel_path, **outcome})
-                break
-            if outcome['status'] == 'missing':
-                per_file.append({'file': rel_path, **outcome})
-
-        if updated:
-            results.append({
-                'index': index,
-                'status': 'updated',
-                'file': updated,
-                'count': updated_count,
-                'originalText': original_text,
-                'nextText': next_text
-            })
-        else:
-            patched_file = upsert_copy_patch(version_dir, selector, next_text)
-            if patched_file:
-                results.append({
-                    'index': index,
-                    'status': 'patched',
-                    'file': patched_file,
-                    'reason': '源码中没有找到原文案，已按选择器写入运行时文案补丁',
-                    'selector': selector,
-                    'originalText': original_text,
-                    'nextText': next_text
-                })
-            else:
-                results.append({
-                    'index': index,
-                    'status': 'missing',
-                    'reason': '没有在当前版本源码中找到原文案，也缺少可用选择器',
-                    'files': [os.path.relpath(path, root) for path in ordered_files],
-                    'originalText': original_text,
-                    'nextText': next_text
-                })
-
-    return results
+    """Legacy transport only; all writes go through the durable edit service."""
+    from server.copy_edits import EditService
+    import uuid
+    service = EditService(get_project_root())
+    try:
+        return [service.create({
+            'clientEditId': change.get('clientEditId') or str(uuid.uuid4()),
+            'projectId': project_id, 'pageId': page_id, 'version': version,
+            'target': {'type': 'page'}, 'element': change,
+            **({'expectedSourceSha256': change['expectedSourceSha256']} if change.get('expectedSourceSha256') else {})
+        }) for change in changes]
+    finally:
+        service.close()
 
 
 def migrate_to_projects():
@@ -978,8 +669,18 @@ def normalize_page_meta(page, versions, fallback_target_device='mobile'):
     return normalized
 
 
+import threading
+
+_sync_lock = threading.RLock()
+
+
 def sync_projects():
     """Scan filesystem and sync projects.json + portal/shell.js."""
+    with _sync_lock:
+        return _sync_projects_unlocked()
+
+
+def _sync_projects_unlocked():
     root = get_project_root()
     migrate_to_projects()
     discovered = scan_projects_and_pages(root)
@@ -1118,6 +819,7 @@ def sync_projects():
     # External workspaces must never modify installed application code.
     if Path(root).resolve() != workspace.APP_ROOT:
         workspace.write_metadata_snapshot(Path(root), data)
+        workspace.sync_workspace_agents_guidance(Path(root))
         return data
 
     # Update portal/shell.js getDefaultData()
@@ -1147,7 +849,7 @@ def slugify_share_part(value):
     return text or 'page'
 
 
-def build_page_zip_bytes(root, project_id, page_id, version):
+def build_page_zip_bytes(root, project_id, page_id, version, canvas_runtime_hash=None, canvas_entry_path=None):
     """Zip a page version dir (plus its docs dir) and return the bytes.
 
     Mirrors what /api/agent/page/download-zip serves, so a static share can ship
@@ -1160,11 +862,32 @@ def build_page_zip_bytes(root, project_id, page_id, version):
     if not all(isinstance(value, str) and re.fullmatch(r'[a-zA-Z0-9_-]+', value) for value in segments):
         raise ValueError('Invalid projectId/pageId/version format')
     page_dir = Path(root) / 'src/pages' / project_id / page_id
-    if not (page_dir / version).is_dir():
+    base_root = Path(root).resolve()
+    for folder in [page_dir / version, page_dir / 'docs']:
+        if folder.is_symlink() or base_root not in folder.resolve().parents or any(parent.is_symlink() for parent in folder.parents if base_root in parent.parents):
+            raise ValueError('下载资源路径无效。')
+    if not (page_dir / version).is_dir() and not canvas_entry_path:
         raise FileNotFoundError('Version directory not found')
+    from server.canvas_runtime_package import zip_runtime_files, EDITOR_FILES
+    version_dir = page_dir / version
+    if canvas_entry_path:
+        from server.canvas_runtime_package import snapshot_directory
+        version_dir = snapshot_directory(root, canvas_entry_path, segments)
+        page_dir = version_dir.parent
+    extra_runtime = zip_runtime_files(root, version_dir, canvas_runtime_hash)
+    # Generate offline review assets from the same pinned version as the runtime.
+    try:
+        from server.demo_tracking_review import build_review_bundle
+    except ImportError:
+        from demo_tracking_review import build_review_bundle
+    manifest = read_share_tracking(version_dir)
+    review_html, review_bridges = build_review_bundle(version, manifest)
+    if manifest is None:
+        review_bridges = {}
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
-        for folder in [page_dir / version, page_dir / 'docs']:
+        archive.writestr('review.html', review_html)
+        for folder in [version_dir, page_dir / 'docs']:
             if not folder.is_dir():
                 continue
             for file in folder.rglob('*'):
@@ -1172,7 +895,61 @@ def build_page_zip_bytes(root, project_id, page_id, version):
                 if file.is_symlink():
                     raise ValueError('下载资源不能包含符号链接。')
                 if file.is_file() and not any(part.startswith('.') or part in {'node_modules', '__pycache__'} for part in relative.parts):
-                    archive.write(file, relative.as_posix())
+                    if extra_runtime and (relative.as_posix().startswith(version + '/__prota_runtime/') or len(relative.parts) == 2 and relative.name in EDITOR_FILES):
+                        continue
+                    inner = file.relative_to(version_dir).as_posix() if folder == version_dir else ''
+                    if inner in review_bridges and file.suffix.lower() == '.html':
+                        original = file.read_text(encoding='utf-8')
+                        script = review_bridges[inner]
+                        if re.search(r'</head\s*>', original, flags=re.I):
+                            modified = re.sub(r'</head\s*>', lambda m: script + m.group(0), original, count=1, flags=re.I)
+                        else:
+                            modified = script + original
+                        archive.writestr(relative.as_posix(), modified.encode('utf-8'))
+                    else:
+                        archive.write(file, relative.as_posix())
+        for name, content in extra_runtime.items():
+            archive.writestr(version + '/' + name, content)
+    return buffer.getvalue()
+
+
+def build_folder_zip_bytes(root, payload):
+    """Package the shared folder tree using exactly its selected page versions."""
+    import io
+    import zipfile
+
+    folders = {folder['id']: folder for folder in payload['folders']}
+    root_id = payload['folderId']
+
+    def segment(value):
+        name = re.sub(r'[\\/<>:"|?*\x00-\x1f]', '_', str(value)).strip(' .')
+        return name if name and name not in {'.', '..'} else 'folder'
+
+    def folder_path(folder_id):
+        parts, seen = [], set()
+        while folder_id:
+            if folder_id in seen or folder_id not in folders:
+                raise ValueError('Invalid shared folder tree')
+            seen.add(folder_id)
+            folder = folders[folder_id]
+            name = segment(folder.get('name') or folder_id)
+            # Stable IDs keep equally named sibling folders distinct.
+            parts.append(name if folder_id == root_id else f'{name}-{segment(folder_id)}')
+            if folder_id == root_id:
+                return '/'.join(reversed(parts))
+            folder_id = folder.get('parentId')
+        raise ValueError('Shared folder is outside the selected tree')
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+        for folder_id in folders:
+            archive.writestr(folder_path(folder_id) + '/', b'')
+        for page in payload['pages']:
+            page_bytes = build_page_zip_bytes(root, payload['projectId'], page['id'], page['version'], page.get('canvasRuntimeHash'), page.get('canvasEntryPath'))
+            prefix = folder_path(page['parentId']) + '/' + page['id']
+            with zipfile.ZipFile(io.BytesIO(page_bytes)) as page_archive:
+                for item in page_archive.infolist():
+                    archive.writestr(prefix + '/' + item.filename, page_archive.read(item))
     return buffer.getvalue()
 
 
@@ -1226,9 +1003,17 @@ def resolve_share_version_dir(root, project_id, page_id, version):
     return version_dir
 
 
-def read_share_prd(root, project_id, page_id, version, requested_path=''):
+def read_share_prd(root, project_id, page_id, version, requested_path='', strict_version=False, requested_explicit=True):
     documents = list_prd_documents(root, project_id, page_id, version)
     candidates = []
+    if strict_version:
+        allowed = [d for d in documents if d.get('prototypeVersion') == version or (requested_explicit and requested_path and d['path'].lstrip('/') == requested_path.lstrip('/'))]
+        allowed.sort(key=lambda d: d['path'].lstrip('/') != requested_path.lstrip('/'))
+        for document in allowed:
+            path, filename = resolve_prd_document_path(root, project_id, page_id, version, document['path'])
+            if os.path.isfile(path):
+                return {'content': Path(path).read_text(encoding='utf-8'), 'filename': filename, 'path': os.path.relpath(path, root).replace(os.sep, '/')}
+        return {'content': '', 'filename': '', 'path': ''}
     # Use this prototype's associations before unrelated reading history.
     # Template READMEs remain available but come last among associated files.
     associated = [doc['path'] for doc in sorted(documents, key=lambda doc: str(doc.get('filename') or '').lower() == 'readme.md')
@@ -1443,6 +1228,34 @@ def read_share_mindmap(root, project_id, page_id, version, requested_path=''):
 
 
 
+def read_share_tracking(version_dir):
+    """Read a bounded, version-scoped measurement specification for shared previews."""
+    manifest = Path(version_dir) / 'tracking' / 'events.json'
+    if not manifest.is_file():
+        return None
+    try:
+        if manifest.stat().st_size > 8 * 1024 * 1024:
+            return None
+        with manifest.open('r', encoding='utf-8') as source:
+            data = json.load(source)
+        if not isinstance(data, dict) or data.get('schemaVersion') not in (1, 2):
+            return None
+        events = data.get('events')
+        if not isinstance(events, list) or len(events) > (2400 if data.get('schemaVersion') == 2 else 12):
+            return None
+        if not isinstance(data.get('scope'), dict):
+            return None
+        if data.get('schemaVersion') == 2:
+            screens = data.get('screens')
+            if not isinstance(screens, list) or not 1 <= len(screens) <= 200 or any(not isinstance(screen, dict) for screen in screens):
+                return None
+        if any(not isinstance(event, dict) or not isinstance(event.get('targets'), list) for event in events):
+            return None
+        return data
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def read_share_annotations(version_dir):
     ann_path = os.path.join(version_dir, 'annotations.json')
     if os.path.isfile(ann_path):
@@ -1479,6 +1292,11 @@ def build_share_page_html(share_data):
     title = f'{share_data.get("pageName") or share_data.get("pageId") or "Prota"} {str(share_data.get("version") or "").upper()} · Prota Share'.strip()
     share_script = f'<script>window.__READIFY_SHARE__ = {data_json};</script>'
     html = html.replace('<script src="/workspace-data.js"></script>', '')
+    # Product UI token/primitives links are relative in /portal/index.html.
+    # Share pages live under /shares/, so resolve them back to the product
+    # installation rather than requesting non-existent /shares/ui/*.css.
+    html = html.replace('href="ui/', 'href="/portal/ui/')
+    html = html.replace('href="agent/', 'href="/portal/agent/')
     html = html.replace('href="modules/settings/', 'href="/portal/modules/settings/')
     html = html.replace('href="modules/sharing/', 'href="/portal/modules/sharing/')
 
@@ -2372,6 +2190,10 @@ _PRODUCT_BUILD = _product_build()
 
 
 class BridgeHandler(http.server.SimpleHTTPRequestHandler):
+    # Browsers can preconnect without sending a request. Bound the wait so an
+    # idle socket cannot block this single-threaded server indefinitely.
+    timeout = 15
+
     # Ensure UTF-8 charset for text-based files to avoid garbled characters in browsers
     extensions_map = http.server.SimpleHTTPRequestHandler.extensions_map.copy()
     extensions_map.update({
@@ -2385,7 +2207,7 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
 
     def is_local_request(self):
         host = str(self.headers.get('Host', '')).split(':', 1)[0].strip('[]').lower()
-        return host in {'localhost', '127.0.0.1', '::1'}
+        return host in _configured_local_hosts()
 
     def workspace_reply(self, status, payload):
         self.send_response(status)
@@ -2400,11 +2222,13 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
 
     def translate_path(self, url_path):
         clean = urllib.parse.unquote(urllib.parse.urlsplit(url_path).path).lstrip('/')
+        if any(part.startswith('user-edits') or part == 'user-edit-assets' for part in Path(clean).parts):
+            return str(workspace.CONFIG_DIR / '__denied__')
         if clean == 'data/template-states.json':
             return str(workspace.CONFIG_DIR / 'template-states.json')
         if clean == 'workspace-data.js':
             return str(workspace.workspace_root() / 'portal/shell.js')
-        asset = clean in {'data/projects.json', 'data/projects.snapshot.json'} or any(clean == prefix or clean.startswith(prefix + '/') for prefix in ('src/pages', 'assets', 'shares', 'data/agent-uploads'))
+        asset = clean in {'data/projects.json', 'data/projects.snapshot.json'} or any(clean == prefix or clean.startswith(prefix + '/') for prefix in ('src/pages', 'src/template-library', 'assets', 'shares', 'data/agent-uploads'))
         if asset:
             root = workspace.workspace_root()
             resolved = (root / clean).resolve()
@@ -2420,12 +2244,18 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
         return str(resolved) if resolved == workspace.APP_ROOT or workspace.APP_ROOT in resolved.parents else str(workspace.CONFIG_DIR / '__denied__')
 
     def do_HEAD(self):
+        from server.canvas_runtime_http import serve as serve_canvas_runtime
+        if serve_canvas_runtime(self, workspace):
+            return
         if urllib.parse.urlsplit(self.path).path.startswith('/__prota_preview/'):
             from server.preview_http import serve
             return serve(self, workspace)
         return super().do_HEAD()
 
     def do_GET(self):
+        from server.canvas_runtime_http import serve as serve_canvas_runtime
+        if serve_canvas_runtime(self, workspace):
+            return
         clean_path = self.path.split('?')[0]
         if clean_path == '/api/preview/config':
             from server.preview_http import configuration
@@ -2433,6 +2263,11 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
         if clean_path.startswith('/__prota_preview/'):
             from server.preview_http import serve
             return serve(self, workspace)
+        if clean_path.startswith('/api/copy-edits/v2'):
+            if not self.workspace_local():
+                return self.workspace_reply(403, {'error': '只能在本机管理人工修改'})
+            from server.copy_edits import handle
+            return handle(self, get_project_root())
         if clean_path == '/api/product/health':
             import hashlib
             return self.workspace_reply(200, {'product': 'prota', 'installation': hashlib.sha256(str(workspace.APP_ROOT.resolve()).encode()).hexdigest(), 'build': _PRODUCT_BUILD})
@@ -2540,13 +2375,16 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_POST(self):
         clean_path = self.path.split('?')[0]
+        if clean_path == '/api/tracking/review':
+            from server.tracking_review_http import mutate
+            return mutate(self, workspace)
         if clean_path == '/api/preview/config':
             from server.preview_http import configuration
             return configuration(self, workspace, update=True)
         if clean_path in {'/api/boards/versions/create', '/api/boards/versions/restore', '/api/boards/versions/manage', '/api/boards/transactions/recover'}:
             from server.board_http import mutate
             return mutate(self, workspace)
-        if clean_path in {'/api/canvas/save', '/api/canvas/upgrade'}:
+        if clean_path in {'/api/canvas/save', '/api/canvas/upgrade', '/api/canvas/paste-resources'}:
             if not self.workspace_local() or not self.headers.get('Content-Type', '').startswith('application/json'):
                 return self.workspace_reply(403, {'error': '只能在本机保存画布。'})
             if workspace.bridge_locked():
@@ -2556,8 +2394,12 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
                 if length <= 0 or length > 24 * 1024 * 1024:
                     return self.workspace_reply(413, {'error': '画布数据过大，请减少图片或使用本版本 assets 文件。'})
                 from server.canvas_store import save_canvas, upgrade_runtime
+                if clean_path == '/api/canvas/paste-resources':
+                    from server.canvas_store import copy_canvas_resources
+                    return self.workspace_reply(200, copy_canvas_resources(workspace.workspace_root(), json.loads(self.rfile.read(length))))
                 if clean_path == '/api/canvas/upgrade':
-                    return self.workspace_reply(200, upgrade_runtime(workspace.workspace_root(), json.loads(self.rfile.read(length)), Path(get_application_root()) / 'src/templates/infinite-canvas'))
+                    from server.canvas_runtime_package import migrate_entry
+                    return self.workspace_reply(200, migrate_entry(workspace.workspace_root(), json.loads(self.rfile.read(length)), get_application_root()))
                 code, result = save_canvas(workspace.workspace_root(), json.loads(self.rfile.read(length)))
                 return self.workspace_reply(code, result)
             except (ValueError, OSError, TypeError) as error:
@@ -2622,6 +2464,11 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
                 return self.workspace_reply(200, manage(get_project_root(), params, self.headers.get('Host', 'localhost:8080')))
             except Exception as error:
                 return self.workspace_reply(400, {'error': str(error)})
+        if clean_path.startswith('/api/copy-edits/v2'):
+            if not self.workspace_local():
+                return self.workspace_reply(403, {'error': '只能在本机管理人工修改'})
+            from server.copy_edits import handle
+            return handle(self, get_project_root())
         if self.path.startswith('/api/iterate'):
             self.handle_iterate()
         elif self.path.startswith('/api/create-project'):
@@ -2773,7 +2620,8 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
                 return self.workspace_reply(400, {'error': '暂不支持该模板的快捷创建。'})
 
             root = get_project_root()
-            template_dir = os.path.join(get_application_root(), 'src', 'templates', template)
+            from server.canvas_runtime_package import feature_flags
+            template_dir = os.path.join(get_application_root(), 'src', 'templates', 'infinite-canvas-document' if feature_flags()['sharedCanvasRuntime'] else 'infinite-canvas')
             if not os.path.isdir(template_dir):
                 return self.workspace_reply(500, {'error': '产品模板缺失，请重新安装后重试。'})
 
@@ -3634,47 +3482,24 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
             self.wfile.write(f"Server error: {str(e)}".encode('utf-8'))
 
     def handle_copy_edits(self):
-        content_length = int(self.headers.get('Content-Length', '0'))
-        post_data = self.rfile.read(content_length)
-        params = json.loads(post_data.decode('utf-8') or '{}')
-
-        project_id = params.get('projectId', 'readify')
-        page_id = params.get('pageId')
-        version = params.get('version')
-        changes = params.get('changes')
-
-        if not page_id or not version or not isinstance(changes, list):
-            self.send_response(400)
-            self.end_headers()
-            self.wfile.write(b'Missing pageId, version, or changes')
-            return
-
+        if not self.workspace_local():
+            return self.workspace_reply(403, {'error': '只能在本机修改文案'})
         try:
-            results = apply_copy_edits(project_id, page_id, version, changes)
-            updated_count = len([item for item in results if item.get('status') in ('updated', 'patched')])
-            response = {
-                "status": "success" if updated_count == len(changes) else "partial",
-                "updatedCount": updated_count,
-                "totalCount": len(changes),
-                "results": results
-            }
-            self.send_response(200)
-            self.send_header('Content-type', 'application/json; charset=UTF-8')
-            self.end_headers()
-            self.wfile.write(json.dumps(response, ensure_ascii=False).encode('utf-8'))
-        except FileNotFoundError as e:
-            self.send_response(404)
-            self.end_headers()
-            self.wfile.write(str(e).encode('utf-8'))
-        except ValueError as e:
-            self.send_response(400)
-            self.end_headers()
-            self.wfile.write(str(e).encode('utf-8'))
-        except Exception as e:
-            print(f"Error in handle_copy_edits: {str(e)}")
-            self.send_response(500)
-            self.end_headers()
-            self.wfile.write(f"Server error: {str(e)}".encode('utf-8'))
+            length = int(self.headers.get('Content-Length', '0'))
+            if not 0 < length <= 64000:
+                raise ValueError('请求大小无效')
+            params = json.loads(self.rfile.read(length))
+            changes = params.get('changes')
+            if not isinstance(changes, list) or not 0 < len(changes) <= 100:
+                raise ValueError('缺少有效修改内容')
+            results = apply_copy_edits(params.get('projectId'), params.get('pageId'), params.get('version'), changes)
+            count = sum(item['status'] in ('committed', 'verified') for item in results)
+            return self.workspace_reply(200, {'status': 'committed' if count == len(results) else 'pending',
+                                             'updatedCount': count, 'totalCount': len(results), 'results': results})
+        except (ValueError, TypeError):
+            return self.workspace_reply(400, {'error': '请求格式无效'})
+        except Exception:
+            return self.workspace_reply(503, {'error': '保存服务暂不可用，请保留输入后重试'})
 
     def handle_bind_jump(self):
         content_length = int(self.headers.get('Content-Length', '0'))
@@ -4194,6 +4019,81 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
                 except Exception as e:
                     print(f"Failed to remove temporary capture html: {e}")
 
+    def publish_share(self, deployer, path, **options):
+        import threading
+        stream = self.headers.get('Accept') == 'application/x-ndjson'
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/x-ndjson' if stream else 'application/json')
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        stop = threading.Event()
+        lock = threading.Lock()
+
+        def send(data):
+            with lock:
+                try:
+                    self.wfile.write(data)
+                    self.wfile.flush()
+                except OSError:
+                    stop.set()
+
+        def heartbeat():
+            while not stop.wait(8):
+                send(b'\n' if stream else b' ')
+
+        if stream:
+            def report(percent, stage):
+                send((json.dumps(dict(percent=percent, stage=stage)) + '\n').encode())
+            deployer.report = report
+            report(20, '等待发布')
+        worker = threading.Thread(target=heartbeat, daemon=True)
+        worker.start()
+        try:
+            deployer.deploy(path, **options)
+            return ''
+        except Exception as error:
+            return str(error) or '发布未完成，请重试。'
+        finally:
+            stop.set()
+            worker.join(timeout=2)
+
+    def resume_frozen_mcp_share(self, root, params, policy):
+        """Retry before inspecting mutable workspace records or working files."""
+        if not policy or not policy.get('mcpTokenHash'):
+            return False
+        from server.deployer import VercelDeployer, share_payload
+        from server.share_security import save_policy, public_policy
+        root = Path(root)
+        frozen = root / 'data/share-mcp-drafts' / policy['mcpTokenHash']
+        files = list((frozen / 'content/shares').glob('*-static.html'))
+        saved_policy = json.loads((frozen / 'policy.json').read_text()) if (frozen / 'policy.json').is_file() else None
+        if saved_policy is None:
+            published = root / 'data/published-static'
+            policies_file = published / '.share-access.json'
+            policies = json.loads(policies_file.read_text()) if policies_file.is_file() else {}
+            match = next(((name, p) for name, p in policies.items() if p.get('mcpTokenHash') == policy['mcpTokenHash']), None)
+            if match:
+                name, saved_policy = match
+                files = [published / 'shares' / name]
+        if saved_policy is None:
+            return False
+        if len(files) != 1 or not files[0].is_file():
+            raise ValueError('MCP 分享草稿不完整，请重新创建分享。')
+        payload = share_payload(files[0])
+        if payload.get('projectId') != params.get('projectId', 'readify') or (
+                payload.get('mode') == 'folder' and payload.get('folderId') != params.get('folderId')) or (
+                payload.get('mode') != 'folder' and (payload.get('pageId') != params.get('pageId') or payload.get('version') != params.get('version'))):
+            raise ValueError('MCP 凭证已绑定其他分享范围。')
+        save_policy(root, files[0].name, saved_policy)
+        domain = load_settings().get('staticDomain', '')
+        warning = self.publish_share(VercelDeployer(root), root / 'shares' / files[0].name)
+        self.wfile.write(json.dumps({'status': 'partial' if warning else 'success', 'shareType': 'static',
+                                    'path': 'shares/' + files[0].name,
+                                    'url': f'https://{domain}/shares/{files[0].name}',
+                                    'pageCount': len(payload.get('pages', [])) if payload.get('mode') == 'folder' else 1,
+                                    'access': public_policy(saved_policy), 'deployWarning': warning}).encode())
+        return True
+
     def handle_share_page(self):
         content_length = int(self.headers.get('Content-Length', '0'))
         post_data = self.rfile.read(content_length)
@@ -4216,6 +4116,7 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
             self.wfile.write(b'Missing pageId or version')
             return
 
+        response_started = False
         try:
             try:
                 from server.share_security import create_policy, save_policy, public_policy
@@ -4223,14 +4124,18 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
                 from share_security import create_policy, save_policy, public_policy
             if share_type != 'static' and params.get('access') is not None:
                 raise ValueError('有效期和密码保护仅支持链接分享。')
-            access_policy = create_policy(params.get('access')) if share_type == 'static' else None
+            access_policy = create_policy(params.get('access'), params.get('mcpToken')) if share_type == 'static' else None
             root = get_project_root()
+            if self.resume_frozen_mcp_share(root, params, access_policy):
+                return
             sync_projects()
             version_dir = resolve_share_version_dir(root, project_id, page_id, version)
             page = read_project_page(root, project_id, page_id) or {}
             page_name = params.get('pageName') or page.get('name') or page_id
             annotations = read_share_annotations(version_dir)
-            prd = read_share_prd(root, project_id, page_id, version, params.get('prdPath') or '')
+            tracking = read_share_tracking(version_dir)
+            prd = read_share_prd(root, project_id, page_id, version, params.get('prdPath') or '', strict_version=bool(access_policy and access_policy.get('mcpTokenHash')),
+                                 requested_explicit=params.get('prdSelection') != 'remembered')
             diagram = read_share_drawio(root, project_id, page_id, version, params.get('diagramPath') or '')
             mindmap = read_share_mindmap(root, project_id, page_id, version, params.get('mindmapPath') or '')
 
@@ -4248,6 +4153,7 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
                 'includePrd': include_prd,
                 'demoPath': f'/src/pages/{project_id}/{page_id}/{version}/index.html',
                 'annotations': annotations if include_annotations else [],
+                'tracking': tracking,
                 'prdContent': prd.get('content') if include_prd else '',
                 'prdPath': f'/{prd.get("path")}' if include_prd and prd.get('path') else '',
                 'prdFilename': prd.get('filename') if include_prd else '',
@@ -4277,6 +4183,7 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
                 'shareType': share_type,
                 'generatedAt': share_data['generatedAt'],
                 'annotations': annotations if include_annotations else [],
+                'tracking': tracking,
                 'prdContent': prd.get('content') if include_prd else '',
                 'prdPath': f'/{prd.get("path")}' if include_prd and prd.get('path') else '',
                 'prdFilename': prd.get('filename') if include_prd else '',
@@ -4288,7 +4195,8 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
                 'mindmapPath': mindmap.get('path') or '',
                 'mindmapFilename': mindmap.get('filename') or '',
                 'mindmaps': mindmap.get('mindmaps') or [],
-                'documents': list_prd_documents(root, project_id, page_id, version)
+                'documents': list_prd_documents(root, project_id, page_id, version),
+                'mcpSelectedPrdPath': (params.get('prdPath') or '') if params.get('prdSelection') != 'remembered' else ''
             }
 
             # Static shares: pre-build a downloadable zip (version dir + docs) and
@@ -4296,7 +4204,9 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
             # without the backend tunnel (prota.*) being up.
             extra_deploy_files = []
             if share_type == 'static':
-                zip_bytes = build_page_zip_bytes(root, project_id, page_id, version)
+                from server.canvas_runtime_package import pin_share_pages
+                pin_share_pages(root, shell_share_data)
+                zip_bytes = build_page_zip_bytes(root, project_id, page_id, version, shell_share_data.get('canvasRuntimeHash'), shell_share_data.get('canvasEntryPath'))
                 zip_filename = f'{slugify_share_part(page_id)}-{version}-static.zip'
                 with open(os.path.join(share_dir, zip_filename), 'wb') as zf:
                     zf.write(zip_bytes)
@@ -4307,7 +4217,7 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
                 f.write(build_share_page_html(shell_share_data))
 
             if access_policy:
-                save_policy(root, filename, access_policy, (params.get('access') or {}).get('password', ''))
+                save_policy(root, filename, access_policy, (params.get('access') or {}).get('password', ''), params.get('mcpToken'))
             settings = load_settings()
             static_domain = settings.get("staticDomain", "")
             public_domain = settings.get("publicDomain", "prota.example.com")
@@ -4319,20 +4229,19 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
                 except ImportError:
                     from deployer import VercelDeployer
                 deployer = VercelDeployer(root)
-                try:
-                    deployer.deploy(share_path, project_id=project_id, page_id=page_id, version=version, extra_files=extra_deploy_files)
-                except Exception as e:
-                    deploy_warning = str(e)
-                    print(f"Static share file generated, but Vercel deploy failed: {deploy_warning}", flush=True)
+                deploy_warning = self.publish_share(deployer, share_path, project_id=project_id,
+                                                    page_id=page_id, version=version, extra_files=extra_deploy_files)
+                response_started = True
                 url = f'https://{static_domain}/shares/{filename}' if static_domain else ''
             elif is_public:
                 url = f'https://{public_domain}/shares/{filename}'
             else:
                 host = self.headers.get('Host') or f'localhost:{PORT}'
                 url = f'http://{host}/shares/{filename}'
-            self.send_response(200)
-            self.send_header('Content-type', 'application/json')
-            self.end_headers()
+            if not response_started:
+                self.send_response(200)
+                self.send_header('Content-type', 'application/json')
+                self.end_headers()
             response = {
                 'status': 'partial' if deploy_warning else 'success',
                 'path': f'shares/{filename}',
@@ -4348,11 +4257,23 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
             }
             self.wfile.write(json.dumps(response, ensure_ascii=False).encode('utf-8'))
         except ValueError as e:
+            if response_started:
+                try:
+                    self.wfile.write(json.dumps({'status': 'partial', 'deployWarning': str(e)}, ensure_ascii=False).encode('utf-8'))
+                except Exception:
+                    pass
+                return
             self.send_response(400)
             self.end_headers()
             self.wfile.write(str(e).encode('utf-8'))
         except Exception as e:
             print(f"Error in handle_share_page: {str(e)}")
+            if response_started:
+                try:
+                    self.wfile.write(json.dumps({'status': 'partial', 'deployWarning': f'Server error: {e}'}, ensure_ascii=False).encode('utf-8'))
+                except Exception:
+                    pass
+                return
             self.send_response(500)
             self.end_headers()
             self.wfile.write(f"Server error: {str(e)}".encode('utf-8'))
@@ -4389,8 +4310,10 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
                 from share_security import create_policy, save_policy, public_policy
             if share_type != 'static' and params.get('access') is not None:
                 raise ValueError('有效期和密码保护仅支持链接分享。')
-            access_policy = create_policy(params.get('access')) if share_type == 'static' else None
+            access_policy = create_policy(params.get('access'), params.get('mcpToken')) if share_type == 'static' else None
             root = get_project_root()
+            if self.resume_frozen_mcp_share(root, params, access_policy):
+                return
             sync_projects()
             project = read_project_record(root, project_id) or {}
             project_name = project.get('name') or project_id
@@ -4460,8 +4383,11 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
                 except ValueError:
                     continue
                 annotations = read_share_annotations(version_dir)
+                tracking = read_share_tracking(version_dir)
                 prd = read_share_prd(root, project_id, page.get('id'), version,
-                                     prd_overrides.get(str(page.get('id'))) or params.get('prdPath') or '')
+                                     prd_overrides.get(str(page.get('id'))) or params.get('prdPath') or '',
+                                     strict_version=bool(access_policy and access_policy.get('mcpTokenHash')),
+                                     requested_explicit=str(page.get('id')) in (params.get('prdExplicitPages') or []))
                 diagram = read_share_drawio(root, project_id, page.get('id'), version, params.get('diagramPath') or '')
                 mindmap = read_share_mindmap(root, project_id, page.get('id'), version, params.get('mindmapPath') or '')
                 pages_payload.append({
@@ -4474,10 +4400,12 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
                     'order': _safe_order(page.get('order')),
                     'demoPath': f'/src/pages/{project_id}/{page.get("id")}/{version}/index.html',
                     'annotations': annotations,
+                    'tracking': tracking,
                     'prdContent': prd.get('content') or '',
                     'prdPath': f'/{prd.get("path")}' if prd.get('path') else '',
                     'prdFilename': prd.get('filename') or '',
                     'documents': list_prd_documents(root, project_id, page.get('id'), version),
+                    'mcpSelectedPrdPath': (prd_overrides.get(str(page.get('id'))) or '') if str(page.get('id')) in (params.get('prdExplicitPages') or []) else '',
                     'diagramContent': diagram.get('content') or '',
                     'diagramPath': diagram.get('path') or '',
                     'diagramFilename': diagram.get('filename') or '',
@@ -4510,18 +4438,17 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
             share_dir = os.path.join(root, 'shares')
             os.makedirs(share_dir, exist_ok=True)
             share_path = os.path.join(share_dir, filename)
-            if share_type == 'static':
-                # Each navigation entry downloads its own selected page/version.
-                for page in pages_payload:
-                    zip_filename = f'{slugify_share_part(project_id)}-{slugify_share_part(folder_id)}-{page["id"]}-{page["version"]}-static.zip'
-                    zip_bytes = build_page_zip_bytes(root, project_id, page['id'], page['version'])
-                    (Path(share_dir) / zip_filename).write_bytes(zip_bytes)
-                    page['zipFilename'] = zip_filename
+            zip_filename = f'{slugify_share_part(project_id)}-{slugify_share_part(folder_id)}-folder-{share_type}.zip'
+            from server.canvas_runtime_package import pin_share_pages
+            pin_share_pages(root, share_payload)
+            zip_bytes = build_folder_zip_bytes(root, share_payload)
+            (Path(share_dir) / zip_filename).write_bytes(zip_bytes)
+            share_payload['zipFilename'] = zip_filename
             with open(share_path, 'w', encoding='utf-8', newline='\n') as f:
                 f.write(build_share_page_html(share_payload))
 
             if access_policy:
-                save_policy(root, filename, access_policy, (params.get('access') or {}).get('password', ''))
+                save_policy(root, filename, access_policy, (params.get('access') or {}).get('password', ''), params.get('mcpToken'))
             settings = load_settings()
             static_domain = settings.get("staticDomain", "")
             public_domain = settings.get("publicDomain", "prota.example.com")
@@ -4534,11 +4461,7 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
                     from deployer import VercelDeployer
                 deployer = VercelDeployer(root)
                 page_versions = [(p['id'], p['version']) for p in pages_payload]
-                try:
-                    deployer.deploy(share_path, project_id=project_id, page_versions=page_versions)
-                except Exception as e:
-                    deploy_warning = str(e)
-                    print(f"Static folder share file generated, but Vercel deploy failed: {deploy_warning}", flush=True)
+                deploy_warning = self.publish_share(deployer, share_path, project_id=project_id, page_versions=page_versions)
                 url = f'https://{static_domain}/shares/{filename}' if static_domain else ''
             elif is_public:
                 url = f'https://{public_domain}/shares/{filename}'
@@ -4546,9 +4469,10 @@ class BridgeHandler(http.server.SimpleHTTPRequestHandler):
                 host = self.headers.get('Host') or f'localhost:{PORT}'
                 url = f'http://{host}/shares/{filename}'
 
-            self.send_response(200)
-            self.send_header('Content-type', 'application/json')
-            self.end_headers()
+            if share_type != 'static':
+                self.send_response(200)
+                self.send_header('Content-type', 'application/json')
+                self.end_headers()
             response = {
                 'status': 'partial' if deploy_warning else 'success',
                 'path': f'shares/{filename}',
@@ -4948,16 +4872,42 @@ if __name__ == '__main__':
     else:
         print("  Warning: No projects or pages found.")
 
-    class ReusableTCPServer(socketserver.TCPServer):
+    class ReusableTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         allow_reuse_address = True
+        daemon_threads = True
+        block_on_close = False
 
 
+    from server.user_edit_reconcile import start_worker as start_edit_worker
+    start_edit_worker(workspace.workspace_root, workspace.bridge_locked)
     from server.canvas_autosave import start_worker
     start_worker(workspace.workspace_root, workspace.bridge_locked)
     from server.prd_autosave import start_worker as start_prd_worker
     start_prd_worker(workspace.workspace_root, workspace.bridge_locked)
+    from server.share_expiry import start_worker as start_share_expiry_worker
+    start_share_expiry_worker(workspace.workspace_root, workspace.bridge_locked)
 
     with ReusableTCPServer(("", PORT), BridgeHandler) as httpd:
+        import signal
+        import threading
+
+        def _handle_terminate(signum, frame):
+            threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+        signal.signal(signal.SIGTERM, _handle_terminate)
+        signal.signal(signal.SIGINT, _handle_terminate)
+
+        if os.environ.get('PROTA_PARENT_WATCH') == '1':
+            def _watch_parent():
+                try:
+                    while sys.stdin.buffer.read(1):
+                        pass
+                except Exception:
+                    pass
+                httpd.shutdown()
+
+            threading.Thread(target=_watch_parent, daemon=True).start()
+
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:

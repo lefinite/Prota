@@ -7,6 +7,24 @@ from types import SimpleNamespace
 from server.deployer import VercelDeployer, share_payload
 
 
+class UploadTests(unittest.TestCase):
+    @patch('server.deployer.time.sleep')
+    @patch('server.deployer.run_upload')
+    def test_retry_interrupted_upload_only(self, run, sleep):
+        from server.deployer import upload_release
+        interrupted = SimpleNamespace(returncode=1, stdout='', stderr='Uploading [===============-----] (6.2MB/8.3MB)\nError: This operation was aborted\nTypeError: fetch failed')
+        success = SimpleNamespace(returncode=0, stdout='https://example.com', stderr='')
+        run.side_effect = [interrupted, success]
+        self.assertIs(upload_release(['deploy'], {}, lambda *_: None), success)
+        self.assertEqual(run.call_count, 2)
+        for log in ['403 forbidden', 'Building', '429 rate limit']:
+            failure = SimpleNamespace(returncode=1, stdout='', stderr=log + ' fetch failed')
+            run.side_effect = [failure]
+            self.assertIs(upload_release(['deploy'], {}, lambda *_: None), failure)
+        run.side_effect = [interrupted] * 3
+        self.assertIs(upload_release(['deploy'], {}, lambda *_: None), interrupted)
+
+
 class DirectPublishTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -134,6 +152,33 @@ class DirectPublishTests(unittest.TestCase):
             self.assertEqual(command.call_args.args[0][-1], '--prota-check')
         self.assertEqual(snapshot.read_text(), 'previous public bytes')
 
+    def test_cleanup_starts_only_after_successful_snapshot_commit_and_never_blocks_success(self):
+        config = self.configure_publish()
+        self.deployer.settings['staticDomain'] = 'share.example.com'
+        settings = json.loads((config / 'vercel.json').read_text())
+        settings['staticDomain'] = 'share.example.com'
+        (config / 'vercel.json').write_text(json.dumps(settings))
+        committed = []
+
+        def cleanup(*args):
+            committed.append(((self.root / 'data/published-static/shares' / self.share.name).is_file(),
+                              (config / 'vercel-publish/last-deployment.json').is_file()))
+            raise RuntimeError('cleanup unavailable')
+
+        with patch('server.deployer.workspace.CONFIG_DIR', config), \
+                patch('server.deployer.shutil.which', return_value='/fixture/node'), \
+                patch('server.deployer.opt_in_large_functions'), \
+                patch('server.deployment_retention.schedule_cleanup', side_effect=cleanup) as scheduled, \
+                patch('server.deployer.subprocess.run', return_value=SimpleNamespace(returncode=0, stdout='https://new.vercel.app', stderr='')) as command:
+            self.assertEqual(self.deployer.deploy(self.share), 'https://new.vercel.app')
+            self.assertEqual(committed, [(True, True)])
+            scheduled.assert_called_once_with(settings, 'https://new.vercel.app', self.root)
+            scheduled.reset_mock()
+            command.side_effect = [SimpleNamespace(returncode=0), SimpleNamespace(returncode=1, stderr='failed')]
+            with self.assertRaises(RuntimeError):
+                self.deployer.deploy(self.share)
+            scheduled.assert_not_called()
+
     def test_download_archive_omits_hidden_credentials_and_rejects_symlinks(self):
         import io
         import zipfile
@@ -152,6 +197,22 @@ class DirectPublishTests(unittest.TestCase):
     def test_html_escaped_payload_is_read(self):
         self.share.write_text('<script>window.__READIFY_SHARE__ = {"prdContent":"<\\/script>"};</script>')
         self.assertEqual(share_payload(self.share)['prdContent'],'</script>')
+
+    def test_resolve_node_executable_skips_broken_primary_binary(self):
+        import os
+        from server.deployer import resolve_node_executable
+        broken_dir = self.root / 'broken-bin'
+        healthy_dir = self.root / 'healthy-bin'
+        broken_dir.mkdir()
+        healthy_dir.mkdir()
+        broken = broken_dir / 'node'
+        healthy = healthy_dir / 'node'
+        broken.write_text('#!/bin/sh\nexit 134\n', encoding='utf-8')
+        healthy.write_text('#!/bin/sh\necho v24.23.0\n', encoding='utf-8')
+        broken.chmod(0o755)
+        healthy.chmod(0o755)
+        with patch.dict('os.environ', {'PATH': f'{broken_dir}{os.pathsep}{healthy_dir}'}):
+            self.assertEqual(resolve_node_executable(), str(healthy))
 
 if __name__ == '__main__':
     unittest.main()

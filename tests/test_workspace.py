@@ -4,6 +4,7 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch
+from subprocess import CompletedProcess, TimeoutExpired
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
@@ -14,7 +15,7 @@ class WorkspaceTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix='prota-workspace-test-')
         self.base = Path(self.temporary.name).resolve()
-        self.source = self.base / 'application'
+        self.source = self.base / 'application #?'
         self.config = self.base / 'config'
         self.patchers = [patch.object(workspace, 'APP_ROOT', self.source),
                          patch.object(workspace, 'CONFIG_DIR', self.config),
@@ -33,6 +34,7 @@ class WorkspaceTests(unittest.TestCase):
             'src/pages/demo/reader/v1/app.js': 'console.log(1)',
             'src/pages/demo/reader/v1/annotations.json': '[{"text":"标注"}]',
             'src/pages/demo/reader/docs/product.md': '# 文档',
+            'src/template-library/custom/manifest.json': '{"id":"custom"}',
             'data/agent-sessions/session.json': '{"id":"session"}',
             'data/agent-uploads/image.png': 'image fixture',
             'data/agent-checkpoints/checkpoint.json': '{}',
@@ -75,6 +77,24 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn('const defaultData = ', (target / 'portal/shell.js').read_text())
         self.assertEqual(json.loads((target / 'workspace.json').read_text())['formatVersion'], 1)
         self.assertFalse(workspace.LOCK_PATH.exists())
+
+    def test_migration_preserves_live_wal_ledger_and_snapshots(self):
+        import sqlite3
+        ledger = self.source / 'data/user-edits.sqlite3'
+        connection = sqlite3.connect(ledger)
+        self.addCleanup(connection.close)
+        connection.execute('PRAGMA journal_mode=WAL')
+        connection.execute('CREATE TABLE edits (text TEXT)')
+        connection.execute('INSERT INTO edits VALUES (?)', ('人工修改',))
+        connection.commit()
+        self.write('data/user-edit-assets/snapshots/fixture', '完整恢复快照')
+        target = self.base / 'ledger-copy'
+        self.assertEqual(self.run_change(target)['state'], 'complete')
+        from contextlib import closing
+        with closing(sqlite3.connect(target / 'data/user-edits.sqlite3')) as copied:
+            self.assertEqual(copied.execute('SELECT text FROM edits').fetchone()[0], '人工修改')
+            self.assertEqual(copied.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
+        self.assertEqual((target / 'data/user-edit-assets/snapshots/fixture').read_text(), '完整恢复快照')
 
     def test_hash_mismatch_does_not_switch_or_delete_source(self):
         with patch.object(workspace, 'digest', side_effect=[b'first', b'changed']):
@@ -128,6 +148,27 @@ class WorkspaceTests(unittest.TestCase):
             workspace.start(str(target), 'migrate', str(self.source))
         self.assertEqual(workspace.workspace_root(), self.source)
         self.assertEqual((target / '.DS_Store').read_text(), 'keep')
+
+    def test_environment_override_cannot_report_a_switch_that_would_be_ignored(self):
+        with patch.dict(workspace.os.environ, {'READIFY_WORKSPACE': str(self.source)}):
+            with self.assertRaisesRegex(ValueError, 'READIFY_WORKSPACE'):
+                workspace.plan(str(self.base / 'target'), 'migrate')
+        self.assertFalse(workspace.CONFIG_PATH.exists())
+
+    def test_mac_picker_distinguishes_selection_cancel_and_failure(self):
+        with patch.object(workspace.sys, 'platform', 'darwin'), patch.object(workspace.subprocess, 'run') as run:
+            run.return_value = CompletedProcess([], 0, '/tmp/新工作区 \n', '')
+            self.assertEqual(workspace.native_directory(), '/tmp/新工作区 ')
+            self.assertEqual(run.call_args.args[0][:3], ['/usr/bin/osascript', '-l', 'JavaScript'])
+            run.return_value = CompletedProcess([], 0, '', '')
+            self.assertIsNone(workspace.native_directory())
+            run.return_value = CompletedProcess([], 1, '', 'panel failed')
+            with patch('sys.stderr'):
+                with self.assertRaisesRegex(ValueError, '无法打开'):
+                    workspace.native_directory()
+            run.side_effect = TimeoutExpired('osascript', 120)
+            with self.assertRaisesRegex(ValueError, '超时'):
+                workspace.native_directory()
 
     def test_destination_populated_while_copying_is_not_overwritten(self):
         target = self.base / 'race'

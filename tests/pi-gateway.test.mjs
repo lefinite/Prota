@@ -120,6 +120,16 @@ test('Gateway HTTP/SSE uses real Pi for tools, approval, checkpoints, restart, f
             if (!data) continue;
             const event = JSON.parse(data.slice(5)); events.push(event);
             if (event.type === 'approval_request') {
+                // Auto-binding a newly created page must not terminate a run
+                // that is waiting for permission to execute its next tool.
+                const beforeContext = await json(`${route}/history`);
+                await json(`${route}/set-context`, { ...context, version: 'v2', sessionScope: 'page' });
+                const afterContext = await json(`${route}/history`);
+                assert.equal(afterContext.context.version, 'v2');
+                assert.equal(afterContext.runState.active, true);
+                assert.equal(afterContext.engineInfo.piSessionId, beforeContext.engineInfo.piSessionId);
+                assert.equal(afterContext.pendingApproval.id, event.payload.approval.id);
+                await json(`${route}/set-context`, { ...context, sessionScope: 'page' });
                 const competing = await fetch(`${base}${route}/message`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ ...context, message: 'Do not duplicate the active run.' }) });
                 const busy = await competing.text();
@@ -130,6 +140,11 @@ test('Gateway HTTP/SSE uses real Pi for tools, approval, checkpoints, restart, f
         }
     }
     assert.ok(events.some(event => event.type === 'approval_request'), output + JSON.stringify(events));
+    const firstModelRequest = requests.find(request => request.model === 'fixture-model');
+    const toolNames = firstModelRequest.tools.map(tool => tool.function.name);
+    assert.ok(toolNames.includes('mcp__prota_web_search__web_search'));
+    assert.ok(toolNames.includes('mcp__prota_web_search__fetch_content'));
+    assert.match(JSON.stringify(firstModelRequest.messages), /Use the Prota web tools proactively/);
     assert.equal(events.filter(event => event.type === 'run_finished').length, 1, JSON.stringify(events));
     assert.equal(events.filter(event => event.type === 'run_failed').length, 0, JSON.stringify(events));
     assert.ok(events.some(event => event.type === 'run_changes' && event.payload.files?.length));
@@ -143,7 +158,21 @@ test('Gateway HTTP/SSE uses real Pi for tools, approval, checkpoints, restart, f
     const runId = events.find(event => event.type === 'run_finished').payload.runId;
     await json(`${route}/runs/${runId}/rollback`, { mode: 'single' });
     assert.equal(await fs.readFile(path.join(page, 'app.js'), 'utf8'), initial);
+    const outside = await json('/api/agent/session', {
+        projectId: context.projectId, sessionScope: 'global', createdOutsideProject: true, title: '有标题的草稿', providerConfig
+    });
+    assert.equal(outside.createdOutsideProject, true);
+    await json(`/api/agent/session/${outside.sessionId}/set-context`, { projectId: 'other', sessionScope: 'global' });
     await stop(); await start();
+    const latest = (await json('/api/agent/sessions?limit=1&includeDrafts=1')).sessions[0];
+    assert.equal(latest.id, outside.sessionId);
+    assert.equal(latest.createdOutsideProject, true);
+    assert.equal(latest.hasHistory, false);
+    const visible = (await json('/api/agent/sessions')).sessions;
+    assert.ok(visible.some(item => item.id === id), 'a session with a real run is listed');
+    assert.ok(!visible.some(item => item.id === outside.sessionId), 'a named draft stays off the list across restarts');
+    assert.deepEqual((await json('/api/agent/sessions?query=' + encodeURIComponent('有标题的草稿'))).sessions, []);
+    assert.equal((await json(`/api/agent/session/${outside.sessionId}/history`)).createdOutsideProject, true);
     const restored = await json(`${route}/history`);
     assert.equal(restored.engineInfo.piSessionId, history.engineInfo.piSessionId);
     assert.equal((await json('/api/agent/health')).piRuntimes, 0);

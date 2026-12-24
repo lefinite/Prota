@@ -124,12 +124,13 @@ class ShareManagerTests(unittest.TestCase):
         try:
             with patch.object(bridge.workspace, 'bridge_locked', return_value=False), patch.object(bridge.workspace, 'workspace_root', return_value=self.root), patch.object(bridge, 'get_project_root', return_value=str(self.root)):
                 base = 'http://127.0.0.1:' + str(server.server_port)
-                with urllib.request.urlopen(base + '/api/shares') as response:
+                client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with client.open(base + '/api/shares') as response:
                     self.assertEqual(json.load(response), {'items': []})
                 for headers in [{'Origin': 'https://external.example'}, {'Host': 'external.example'}]:
                     request = urllib.request.Request(base + '/api/shares/manage', data=b'{}', headers={'Content-Type':'application/json', **headers})
                     with self.assertRaises(urllib.error.HTTPError) as error:
-                        urllib.request.urlopen(request)
+                        client.open(request)
                     self.assertEqual(error.exception.code, 403)
                     error.exception.close()
         finally:
@@ -159,7 +160,7 @@ class ShareManagerTests(unittest.TestCase):
                 self.assertEqual(len(grants), 1)
                 self.assertEqual(grants[0]['entries'][0], '/shares/other-v1-static.html')
             return SimpleNamespace(returncode=0, stdout='https://fixture.vercel.app', stderr='')
-        with patch('server.deployer.workspace.CONFIG_DIR', config), patch('server.deployer.subprocess.run', side_effect=run), patch('server.deployer.shutil.which', return_value='/fixture/node'), patch.object(share_manager, 'VercelDeployer', side_effect=lambda root: VercelDeployer(root, app)):
+        with patch('server.deployer.workspace.CONFIG_DIR', config), patch('server.deployer.subprocess.run', side_effect=run), patch('server.deployer.shutil.which', return_value='/fixture/node'), patch('server.deployer.opt_in_large_functions'), patch.object(share_manager, 'VercelDeployer', side_effect=lambda root: VercelDeployer(root, app)):
             result = share_manager.manage(self.root, {'action':'revoke', 'ids':[local.name]})
         records = {item['id']:item for item in result['items']}
         self.assertEqual(records[local.name]['status'], 'revoked')

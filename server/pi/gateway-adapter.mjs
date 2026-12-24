@@ -11,6 +11,7 @@ import { piRuntime } from '../../scripts/pi-paths.mjs';
 import { verifyPi } from '../../scripts/verify-pi.mjs';
 import { adaptMcpServers } from './mcp-adapter.mjs';
 import { knownSecrets, redactText } from './secrets.mjs';
+import { buildWebSearchRuntime, webSearchPrompt, webSearchServerName, webSearchToolPattern } from './web-search.mjs';
 
 export class ProtaPiGateway {
     constructor({ workspaceRoot, configDirectory }) {
@@ -40,17 +41,23 @@ export class ProtaPiGateway {
         // Prota owns cwd and cancellation through run().signal / interrupt.
         // Old SDK callback options remain visible to validation, so a meaningful
         // custom callback cannot be silently discarded at the RPC boundary.
-        const { cwd, ...jsonOptions } = options;
+        const { cwd, webSearch, ...jsonOptions } = options;
         const provider = { ...session.providerConfig, sdkOptions: { ...session.providerConfig.sdkOptions, ...jsonOptions } };
         if (engine.thinkingLevel && engine.thinkingTarget === JSON.stringify([provider.provider, provider.baseURL, provider.model])) provider.sdkOptions = { ...provider.sdkOptions, reasoningEffort: engine.thinkingLevel };
         const adapted = adaptProvider(provider, { catalog: this.catalog, capabilities: provider.modelCapabilities || {} });
+        const current = this.manager.get(session.id);
+        const web = webSearch ? buildWebSearchRuntime(webSearch) : current?.config.web;
+        if (webSearch || web) {
+            provider.sdkOptions.mcpServers = { ...provider.sdkOptions.mcpServers };
+            delete provider.sdkOptions.mcpServers[webSearchServerName];
+            if (web) provider.sdkOptions.mcpServers[webSearchServerName] = web.mcp;
+        }
         const mcp = adaptMcpServers(provider.sdkOptions.mcpServers);
-        const mcpSignature = createHash('sha256').update(JSON.stringify(mcp)).digest('hex');
+        const mcpSignature = createHash('sha256').update(JSON.stringify([mcp, web?.config])).digest('hex');
         const persistence = provider.sdkOptions.persistSession ?? true;
         const transient = Boolean(session._transient);
         const signature = createHash('sha256').update(JSON.stringify({ root, models: adapted.models, settings: adapted.settings,
             mcpSignature, key: provider.apiKey, piSessionId: engine.piSessionId, persistence, transient })).digest('hex');
-        const current = this.manager.get(session.id);
         if (current && current.config.signature !== signature) {
             if (current.busy) throw new Error('Cannot change provider while a Pi run is active');
             const previous = current.config.adapted;
@@ -72,6 +79,8 @@ export class ProtaPiGateway {
         }
         if (!this.manager.get(session.id)) {
             const prepared = prepareProviderDirectory(paths.config, provider, { catalog: this.catalog, capabilities: provider.modelCapabilities || {} });
+            if (web) await fs.writeFile(path.join(paths.config, 'web-search.json'), JSON.stringify(web.config), { mode: 0o600 });
+            else await fs.rm(path.join(paths.config, 'web-search.json'), { force: true });
             await fs.writeFile(path.join(paths.config, 'mcp.json'), JSON.stringify(mcp.config), { mode: 0o600 });
             await fs.mkdir(paths.sessions, { recursive: true });
             // Builtin resource sources are always sorted after file extensions,
@@ -90,7 +99,7 @@ export class ProtaPiGateway {
                 READIFY_WORKSPACE: root, READIFY_CONFIG_DIR: this.configDirectory,
                 PROTA_PI_REDACT_VALUES: JSON.stringify(mcp.secretValues),
                 PROTA_PI_RUN_CONFIG: path.join(paths.config, 'run.json'),
-                PROTA_PI_MIGRATION_CONFIG: path.join(paths.config, 'migration.json') }, signature, persistence, transient, mcpSignature, mcpNames: mcp.names, paths, adapted: prepared });
+                PROTA_PI_MIGRATION_CONFIG: path.join(paths.config, 'migration.json') }, signature, persistence, transient, mcpSignature, mcpNames: mcp.names, web, paths, adapted: prepared });
         }
         const runtime = await this.manager.ensure(session.id);
         if (!runtime.busy && engine.autoCompaction !== undefined) await runtime.rpc.request('set_auto_compaction', { enabled: engine.autoCompaction });
@@ -113,13 +122,24 @@ export class ProtaPiGateway {
         }
         const allowed = mapAllowedTools(options.allowedTools || ['Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'AskUserQuestion']);
         const denied = new Set(mapAllowedTools(options.disallowedTools || []));
+        const webSearchEnabled = options.webSearch?.enabled === true;
+        const availableTools = normalizeToolSelection(options.tools ?? session.providerConfig.sdkOptions?.tools);
+        if (webSearchEnabled) allowed.push(webSearchToolPattern);
         const policy = { schemaVersion: 1, runId, sessionId: session.id, workspaceRoot: this.workspaceRoot(),
             readRoots: [path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')],
-            allowedTools: allowed, availableTools: normalizeToolSelection(options.tools ?? session.providerConfig.sdkOptions?.tools),
+            allowedTools: allowed, availableTools, webSearchEnabled,
             disallowedTools: [...denied], permissionMode: options.permissionMode || 'default',
             maxTurns: options.maxTurns || 200,
             systemContext: [options.systemPrompt, options.appendSystemPrompt, session.engineInfo.workspaceNotice].filter(Boolean).join('\n\n'),
             reasoningBody: adapted.reasoningBody, legacyRecovery: recovery };
+        if (webSearchEnabled && ['web_search', 'fetch_content'].every(name =>
+            isToolAllowed(policy, `mcp__${webSearchServerName}__${name}`))) {
+            const currentDate = new Intl.DateTimeFormat('sv-SE', { dateStyle: 'short' }).format(new Date());
+            policy.systemContext = [policy.systemContext, `Current local date: ${currentDate}.\n${webSearchPrompt}`].filter(Boolean).join('\n\n');
+        } else if (options.webSearch?.enabled === false) {
+            policy.systemContext = [policy.systemContext,
+                'Prota web search is disabled. Do not use the terminal or another tool as a workaround for web search or public webpage retrieval.'].filter(Boolean).join('\n\n');
+        }
         const filename = runtime.config.env.PROTA_PI_RUN_CONFIG;
         await fs.writeFile(`${filename}.next`, JSON.stringify(policy), { mode: 0o600 });
         await fs.rename(`${filename}.next`, filename);

@@ -5,6 +5,34 @@
   const full = (pattern, value) => typeof value === 'string' && pattern.exec(value)?.[0] === value;
   const identity = value => full(/^[a-zA-Z0-9_-]{1,80}$/, value);
   const number = (value, low, high) => Number.isFinite(value) && value >= low && value <= high;
+  // Keep verbatim with flow-shapes.js KINDS and server/canvas_domain.py FLOW_SHAPES.
+  const FLOW_SHAPES = ['terminator','process','decision','subprocess','connector','document','rounded-rect','database','hexagon-notched','hexagon-arrow','parallelogram','speech-bubble','triangle-right','triangle','trapezoid','star','hexagon','pentagon','octagon','arrow-right','arrow-both','cloud','callout','brace','cross'];
+  function validatePinnedState(p) {
+    const fail = () => { throw Error('画板固定状态无效'); };
+    if (!p || p.version !== 1 || !Number.isSafeInteger(p.adapterVersion) || p.adapterVersion < 1 || typeof p.route !== 'string' || p.route.length > 2048 || !Object.hasOwn(p, 'data')) fail();
+    const path = p.route.split(/[?#]/)[0];
+    if (!path || !path.split('/').every(s => /^[a-zA-Z0-9_.-]+$/.test(s) && s !== '.' && s !== '..')) fail();
+    const ui = p.ui;
+    if (!ui || !Array.isArray(ui.controls) || !Array.isArray(ui.scroll) || !number(ui.x, -1e7, 1e7) || !number(ui.y, -1e7, 1e7)) fail();
+    const selector = s => typeof s === 'string' && s.length > 0 && s.length <= 4096;
+    for (const c of ui.controls) {
+      if (!c || !selector(c.selector) || typeof c.type !== 'string' || !['input','textarea','select','details'].includes(c.tag)) fail();
+      if (['password','file','hidden'].includes(c.type)) fail();
+      if (c.tag === 'details' ? typeof c.open !== 'boolean' : c.tag === 'select' ? !Array.isArray(c.selected) || c.selected.some(v => typeof v !== 'boolean') : typeof c.value !== 'string' || typeof c.checked !== 'boolean') fail();
+    }
+    for (const s of ui.scroll) if (!s || !selector(s.selector) || !number(s.x, -1e7, 1e7) || !number(s.y, -1e7, 1e7)) fail();
+    function data(v, depth = 0) {
+      if (depth > 40) fail();
+      if (v === null || typeof v === 'string' || typeof v === 'boolean' || typeof v === 'number' && Number.isFinite(v)) return;
+      if (!v || typeof v !== 'object') fail();
+      for (const [key, value] of Object.entries(v)) {
+        if (['__proto__','constructor','prototype'].includes(key)) fail();
+        data(value, depth + 1);
+      }
+    }
+    data(p);
+    if (JSON.stringify(p).length > 262144) fail();
+  }
   function createIndex(nodes) {
     const byId = new Map(), children = new Map(), boards = new Map();
     for (const node of nodes) {
@@ -31,11 +59,15 @@
       if (!number(n.x, -1e7, 1e7) || !number(n.y, -1e7, 1e7) || !number(n.width, 16, 1e7) || !number(n.height, 16, 1e7)) throw Error('画布坐标或尺寸无效');
       if (n.parentId != null && typeof n.parentId !== 'string') throw Error('画布容器无效');
       for (const key of ['name','text','src','color']) if (key in n && typeof n[key] !== 'string') throw Error('对象属性无效');
+      if ('flowShape' in n && (n.type !== 'rect' || !FLOW_SHAPES.includes(n.flowShape))) throw Error('流程图形状无效');
+      if ('strokeColor' in n && !full(/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/, n.strokeColor)) throw Error('描边颜色无效');
+      if ('strokeWidth' in n && !number(n.strokeWidth, .5, 10)) throw Error('描边宽度无效');
+      if ('pinnedState' in n) { if (n.type !== 'board') throw Error('仅画板支持固定状态'); validatePinnedState(n.pinnedState); }
       const src = n.src || '';
       if (n.type === 'board' && src && !full(/^boards\/[a-zA-Z0-9_-]+\/index\.html$/, src)) throw Error('画板只能引用本版本 boards 目录');
       if (n.type === 'image' && src && !(/^data:image\/(png|jpeg|webp|gif);base64,/.test(src) || full(/^assets\/[a-zA-Z0-9_.-]+$/, src))) throw Error('图片必须保存在当前版本');
       if ('cloneFrom' in n && (n.type !== 'board' || !full(/^boards\/[a-zA-Z0-9_-]+\/index\.html$/, n.cloneFrom))) throw Error('复制画板来源无效');
-      for (const [key, low, high] of [['opacity',0,1],['radius',0,1000],['fontSize',8,400],['fontWeight',100,900],['padding',0,10000]]) if (key in n && !number(n[key], low, high)) throw Error('样式属性无效');
+      for (const [key, low, high] of [['fillOpacity',0,1],['strokeOpacity',0,1],['textOpacity',0,1],['opacity',0,1],['radius',0,1000],['fontSize',8,400],['fontWeight',100,900],['lineHeight',0.5,5],['letterSpacing',-20,100],['padding',0,10000]]) if (key in n && !number(n[key], low, high)) throw Error('样式属性无效');
       if ('textAlign' in n && !['left','center','right','justify'].includes(n.textAlign)) throw Error('文字对齐属性无效');
       if (state.schemaVersion === 2 && n.type === 'board') {
         if (!identity(n.boardId) || !('boardRevisionId' in n) || (n.boardRevisionId !== null && !identity(n.boardRevisionId))) throw Error('画板版本身份无效');
@@ -60,12 +92,14 @@
         if (!edge || !identity(edge.id) || edges.has(edge.id) || !identity(edge.fromInstanceId) || !identity(edge.toInstanceId)) throw Error('画布连线身份无效');
         if ('label' in edge && (typeof edge.label !== 'string' || edge.label.length > 200)) throw Error('连线文案最多 200 字');
         if ('kind' in edge && !['main','secondary','exception'].includes(edge.kind)) throw Error('连线类型无效');
+        if ('color' in edge && !full(/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/, edge.color)) throw Error('连线颜色无效');
         for (const key of ['fromPort','toPort']) if (key in edge && !['auto','left','right','top','bottom'].includes(edge[key])) throw Error('连线连接位置无效');
         for (const key of ['fromAnchor','toAnchor']) if (edge[key] != null) {
           const a=edge[key];
           if (!a || typeof a!=='object' || Array.isArray(a) || !['selector','tag','text','page','src'].every(k=>typeof a[k]==='string') || !a.selector || a.selector.length>1024 || a.tag.length>40 || a.text.length>256 || a.page.length>2048 || !full(/^boards\/[a-zA-Z0-9_-]+\/index\.html$/,a.src)) throw Error('控件连接点无效');
         }
         if (edge.manualRoute != null && (!Array.isArray(edge.manualRoute) || edge.manualRoute.length < 2 || edge.manualRoute.length > 256 || edge.manualRoute.some((p,i,points)=>!p || !number(p.x,-1e7,1e7) || !number(p.y,-1e7,1e7) || (i>0 && p.x!==points[i-1].x && p.y!==points[i-1].y)))) throw Error('连线折点无效');
+        if ('strokeWidth' in edge && !number(edge.strokeWidth, 0.5, 10)) throw Error('连线宽度无效');
         if ('fontSize' in edge && !number(edge.fontSize, 8, 64)) throw Error('连线字号无效');
         edges.add(edge.id);
       }
@@ -152,5 +186,5 @@
     }
     return { ...value, revisions, versions, manageSupported };
   }
-  root.CanvasDomain = Object.freeze({ schemaVersion: 2, validate, load, createIndex, normalizeBoardVersions });
+  root.CanvasDomain = Object.freeze({ schemaVersion: 2, validate, load, createIndex, normalizeBoardVersions, flowShapes: Object.freeze([...FLOW_SHAPES]) });
 })(globalThis);

@@ -43,18 +43,18 @@ try {
     await page.waitForFunction(()=>window.copyCount===1);
     // The server has not completed publishing: the real clipboard must already be ready.
     const message=await page.evaluate(()=>navigator.clipboard.readText());
-    assert.ok(message.startsWith('链接：https://share.example.com/shares/reader-v1-static.html\n有效期：截至 '));
+    assert.ok(message.startsWith(`链接：https://share.example.com/shares/reader-v1-static.html#pwd=${generated}\nMCP：https://share.example.com/mcp/`));
     assert.ok(message.endsWith(`\n密码：${generated}`));
     assert.equal(await page.evaluate(()=>window.opened),0);
     while (!pending.length) await new Promise(resolve=>setTimeout(resolve,10));
     const progress = page.locator('.share-progress');
-    await progress.getByText('分享中',{exact:true}).first().waitFor();
+    await progress.getByText('生成分享文件',{exact:true}).first().waitFor();
     assert.equal(await progress.getByRole('progressbar').count(),0);
     assert.equal(await progress.locator('[data-expand], [data-toggle], .share-flow-compact').count(),0);
     assert.equal(await progress.locator('.share-status-spinner').count(),1);
     assert.equal(await progress.getByRole('button',{name:'关闭分享进度'}).isVisible(),false);
     assert.equal(await progress.getByText('已复制',{exact:true}).first().count(),0,'draft copy must not look like completed publishing');
-    await page.waitForFunction(()=>!document.querySelector('[data-elapsed]').textContent.includes('0 秒'));
+    await page.waitForFunction(()=>document.querySelector('[data-elapsed]').textContent==='10%');
     await page.evaluate(()=>window.shell.createShareFolder('folder','static'));
     assert.equal(await page.locator('.share-access-dialog').count(),1,'pending share must prevent duplicate creation');
     assert.equal(await page.evaluate(()=>window.shareSurface.isConnected),false,'configuration modal must close before the progress toast appears');
@@ -65,6 +65,10 @@ try {
     assert.equal(await page.evaluate(()=>document.elementFromPoint(20,20)?.closest('.share-progress')===null),true);
     assert.equal(requests.length,1);
     assert.equal(await progress.getByRole('progressbar').count(),0);
+    for (const width of [1440,1024,860,1200]) {
+        await page.setViewportSize({width,height:width===1200?900:768});
+        await progress.screenshot({path:'/tmp/share-stage-'+width+'.png'});
+    }
     await page.evaluate(()=>{
         const input=document.createElement('input'); input.id='parallel-work'; document.body.append(input);
         window.blockingAlerts=0; window.alert=()=>{window.blockingAlerts++;};
@@ -85,7 +89,7 @@ try {
     assert.ok(requests[0].access.expiresAt>Date.now());
     pending.shift()();await page.evaluate(()=>window.operation);
     assert.deepEqual(await page.evaluate(()=>window.openedShares),[
-        ['https://share.example.com/shares/reader-v1-static.html','_blank','noopener,noreferrer']
+        [`https://share.example.com/shares/reader-v1-static.html#pwd=${generated}`,'_blank','noopener,noreferrer']
     ],'a successful share must open the published URL once');
     assert.equal(await page.evaluate(()=>window.copyCount),1,'success must not overwrite the clipboard again');
     await progress.getByText('已复制',{exact:true}).first().waitFor();
@@ -97,13 +101,21 @@ try {
     assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),message);
     await page.screenshot({path:'/tmp/prota-share-unified-success.png'});
     await progress.screenshot({path:'/tmp/prota-share-minimal-success.png'});
+    // Clipboard denial must not prevent the server from publishing the link.
+    await page.evaluate(()=>{window.originalCopy=window.shell.copyTextToClipboard; window.shell.copyTextToClipboard=async()=>false; window.operation=window.shell.createSharePage('static');});
+    await page.getByRole('button',{name:'创建分享链接',exact:true}).click();
+    while (!pending.length) await new Promise(resolve=>setTimeout(resolve,10));
+    pending.shift()(); await page.evaluate(()=>window.operation);
+    await progress.getByRole('button',{name:'复制分享信息'}).waitFor();
+    assert.equal(await progress.getByText('分享失败',{exact:true}).count(),0);
+    await page.evaluate(()=>{window.shell.copyTextToClipboard=window.originalCopy; window.opened--; window.openedShares.pop();});
     // A second share uses the same link and the manually changed password, before publishing.
     await page.evaluate(()=>{window.operation=window.shell.createSharePage('static');});
     await page.getByRole('switch',{name:'设置访问密码'}).check();await page.locator('#sharePassword').fill('new4');
     await page.getByRole('button',{name:'创建分享链接',exact:true}).click();
     await page.waitForFunction(()=>window.copyCount===3);
     const changed=await page.evaluate(()=>navigator.clipboard.readText());
-    assert.ok(changed.startsWith('链接：https://share.example.com/shares/reader-v1-static.html\n'));
+    assert.ok(changed.startsWith('链接：https://share.example.com/shares/reader-v1-static.html#pwd=new4\n'));
     assert.ok(changed.endsWith('\n密码：new4'));
     while (!pending.length) await new Promise(resolve=>setTimeout(resolve,10));
     pending.shift()();await page.evaluate(()=>window.operation);
@@ -111,21 +123,22 @@ try {
     await page.getByRole('radio',{name:'永久有效',exact:true}).check();
     await page.getByRole('button',{name:'创建分享链接',exact:true}).click();
     await page.waitForFunction(()=>window.copyCount===4);
-    assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),'链接：https://share.example.com/shares/fixture-folder-folder-static.html');
+    assert.match(await page.evaluate(()=>navigator.clipboard.readText()),/^链接：https:\/\/share\.example\.com\/shares\/fixture-folder-folder-static\.html\nMCP：https:\/\/share\.example\.com\/mcp\/[A-Za-z0-9_-]{43}$/);
     while (!pending.length) await new Promise(resolve=>setTimeout(resolve,10));
     await page.locator('#parallel-work').fill('继续编辑文件夹分享');
     pending.shift()();await page.evaluate(()=>window.operation);
     assert.equal(await page.locator('#parallel-work').evaluate(node=>node===document.activeElement),true,'completion must preserve editing focus');
     // Failure remains visible and unlocks sharing for another attempt.
     await page.unroute('**/api/share-page');
-    await page.route('**/api/share-page', route=>route.fulfill({status:500,body:'测试发布失败'}));
+    let failedRequest;
+    await page.route('**/api/share-page', route=>{failedRequest=route.request().postDataJSON();return route.fulfill({status:500,body:'测试发布失败'});});
     page.on('dialog', dialog=>dialog.accept());
     await page.evaluate(()=>{window.operation=window.shell.createSharePage('static');});
     await page.getByRole('button',{name:'创建分享链接',exact:true}).click();
     await page.evaluate(()=>window.operation);
     await progress.getByText('分享失败',{exact:true}).first().waitFor();
-    await progress.getByRole('button',{name:'查看失败原因',exact:true}).click();
     await progress.getByText('测试发布失败',{exact:true}).waitFor();
+    assert.equal(await progress.getByRole('button',{name:'查看失败原因',exact:true}).getAttribute('aria-expanded'),'true');
     assert.equal(await page.evaluate(()=>window.shareToasts.length),0,'failure must remain in the same surface without a toast');
     await page.screenshot({path:'/tmp/prota-share-unified-failure.png'});
     assert.equal(await page.evaluate(()=>window.shell.shareCreationPending),false);
@@ -134,10 +147,12 @@ try {
     assert.equal(await page.evaluate(()=>window.openedShares[2][0]),'https://share.example.com/shares/fixture-folder-folder-static.html','folder shares must also open on success');
     // Retry stays in the same position and reuses the selected page/version/access settings.
     await page.unroute('**/api/share-page');
+    const failedText = await page.evaluate(()=>navigator.clipboard.readText());
+    const copiesBeforeRetry = await page.evaluate(()=>window.copyCount);
     let retryRequest;
     await page.route('**/api/share-page', route=>{
         retryRequest=route.request().postDataJSON();
-        return route.fulfill({contentType:'application/json',body:JSON.stringify({url:'https://share.example.com/shares/reader-v1-static.html'})});
+        return route.fulfill({contentType:'application/x-ndjson',body:'{"percent":60,"stage":"正在发布"}\n\n{"url":"https://share.example.com/shares/reader-v1-static.html"}'});
     });
     await page.evaluate(()=>{window.shell.activePageId='library';window.shell.activeVersion='v9';});
     await progress.getByRole('button',{name:'重试',exact:true}).click();
@@ -145,6 +160,10 @@ try {
     assert.equal(retryRequest.pageId,'reader');assert.equal(retryRequest.version,'v1');
     assert.equal(await page.evaluate(()=>window.opened),4,'a successful retry must open its published result');
     assert.equal(retryRequest.access.expiresInDays,30);
+    assert.equal(retryRequest.mcpToken,failedRequest.mcpToken);
+    assert.deepEqual(retryRequest.access,failedRequest.access);
+    assert.equal(await page.evaluate(()=>window.copyCount),copiesBeforeRetry);
+    assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),failedText);
     assert.equal(await page.evaluate(()=>window.shell.activePageId),'library');
     assert.equal(await page.locator('.share-access-dialog form').count(),0);
     assert.equal(await page.evaluate(()=>window.shareToasts.length),0);
@@ -183,7 +202,7 @@ try {
     await page.screenshot({path:'/tmp/prota-share-list-settings.png'});
     await page.locator('.share-access-dialog').screenshot({path:'/tmp/prota-share-config-restored.png'});
     await page.getByRole('button',{name:'创建分享链接',exact:true}).click();
-    await progress.getByText('分享中',{exact:true}).first().waitFor();
+    await progress.getByText('生成分享文件',{exact:true}).first().waitFor();
     const rowProgress=await progress.boundingBox();
     assert.ok(rowProgress.height<=44 && rowProgress.width<=220,'publishing needs only a small status panel');
     assert.ok(Math.abs(rowProgress.x+rowProgress.width/2-600)<1,'publishing is a small centered toast regardless of entry point');

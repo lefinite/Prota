@@ -7,7 +7,7 @@
   - `project_id`：当前活动项目的唯一标识；Portal 发起任务时，以运行上下文中的 `projectId` 为准
   - `page_id`：唯一标识（如 `reader`, `library`）
   - `version`：小写 `v` + 数字（如 `v1`, `v2`）
-- 每个版本目录**完全自包含**：必须有自己的 `index.html`, `styles.css`, `app.js`
+- 普通 Demo 每个版本目录**完全自包含**：必须有自己的 `index.html`, `styles.css`, `app.js`；无限画布采用第 2 节的共享编辑器与独立业务文档规则
 - **严禁**跨版本引用 CSS/JS 文件
 
 ## 2. 页面端类型
@@ -17,13 +17,13 @@
   - `web`：Web 页面，使用框架无关的 `src/templates/web-frame/`
   - `canvas`：自由画布，使用中性的 `src/templates/canvas-frame/`；不强制设备外框或 UI 框架
 - 历史页面、缺失 `targetDevice` 的页面一律视为 `mobile`，同步配置时需要补上该属性。
-- 创建项目时不选择端类型。
-- 创建页面默认“智能判断”（`auto` 仅为创建模式，不写入页面元数据），保留手机、Web、自由画布手动选择。先判断呈现方式再加载对应 Skill；用户本次明确文字要求优先于选择器默认值。普通移动端页面仍采用手机框；根据核心任务选择网页或自由画布，不凭单个关键词切换。
-- 创建后保存实际 `targetDevice` 为 `mobile`、`web` 或 `canvas`；后续迭代沿用该方式，除非用户明确要求改变。历史页面不重新推断或批量改写。
+- 创建项目时不选择端类型。**所有新建页面统一创建无限画布**，顶层保存 `targetDevice: "canvas"`、`pageMode: "infinite-canvas"`。
+- Agent 在内部根据需求智能判断各业务画板适合手机 H5、桌面 Web、自定义尺寸还是混合展示；模板只为业务画板提供视觉/组件参考，不决定页面模式，也不改变编辑器样式。
+- `mobile`、`web`、旧 `canvas` 的端类型继续用于读取历史页面；后续迭代沿用历史页面已有方式，不重新推断或批量改写。
 
 ### 页面级无限画布
 
-- 无限画布是独立的页面模式：保存 `targetDevice: "canvas"`、`pageMode: "infinite-canvas"`，完整复制 `src/templates/infinite-canvas/`。既有 `canvas` 页面继续使用中性 canvas-frame，不自动升级。
+- 无限画布是所有新页面的统一模式：保存 `targetDevice: "canvas"`、`pageMode: "infinite-canvas"`，只复制 `src/templates/infinite-canvas-document/` 的轻量文档入口。编辑器由产品共享 Runtime 提供，不复制或修改页面内的编辑器 JS/CSS；编辑器唯一源码为 `src/templates/infinite-canvas/`，启动器为 `src/canvas-runtime/boot.js`。分享和 ZIP 由统一打包器固定并内置 Runtime。既有 `canvas` 页面继续使用中性 canvas-frame，不自动升级。
 - 内部画板和素材属于当前页面版本；画板代码放 `boards/{board_id}/`，图片放 `assets/`，布局保存为 `canvas-data.js`。不将内部画板注册为顶层页面。
 - 迭代、下载和分享包含完整版本目录。修改前读取最新布局，保留无关对象与稳定 ID；不覆盖浏览器未保存的布局。
 
@@ -39,11 +39,8 @@
 ## 4. 新增页面（用户要求“新增页面”时）
 
 1. 在 `src/pages/{project_id}/` 下创建：`{new_page_id}/v1/`；`project_id` 必须使用 Portal 运行上下文中的当前活动项目，不得硬编码 `readify`
-2. 根据页面 `targetDevice` 复制对应模板并编写基础 Demo 代码：
-   - `mobile`：复制 `src/templates/mobile-frame/`
-   - `web`：复制 `src/templates/web-frame/`
-   - `canvas`：复制 `src/templates/canvas-frame/`
-3. 同时在 `projects.json` 和 `portal/shell.js` 的 `defaultData` 中注册新页面
+2. 只复制 `src/templates/infinite-canvas-document/` 作为首版文档入口，编辑器由产品共享 Runtime 提供；根据需求创建一个或多个 `boards/{board_id}/`，每个业务画板有独立 HTML/CSS/JS 并关联 `canvas-data.js`，支持混合手机、Web、自定义形式。
+3. 在 `projects.json` 和 `portal/shell.js` 的 `defaultData` 中注册一个新页面，设置 `targetDevice: "canvas"`、`pageMode: "infinite-canvas"`；画板不注册为顶层页面。用户选择模板时仅读取相关设计规范并应用于合适的画板。
 
 ## 5. UI 交互规则
 
@@ -79,3 +76,20 @@
 ## 9. 界面表达原则
 
 - Avoid unnecessary secondary labels and descriptions. Let the layout do the explaining.（避免不必要的次要标签和描述，让布局本身来传达信息。）
+
+
+## 10. 人工文案修改保护
+
+- 人工直改通过 `/api/copy-edits/v2` 写入真实业务源码，只有重新加载验证通过才显示“已保存”。不得新增 `READIFY_COPY_PATCHES` 或其他 DOM 文案覆盖补丁冒充源码持久化。
+- `data/user-edits.sqlite3` 与 `data/user-edit-assets/` 是工作区的长期恢复材料。Agent 不得改写、删除、清理或打包公开这些内容；整工作区迁移需通过 SQLite backup API 保留 WAL 中的记录。
+- Agent 运行通过持久租约与后置扫描协调人工编辑；出现冲突须保留原/新文案和源码快照并在修改历史中提示。不得用整文件回滚覆盖之后的合法修改。
+- 无限画布根运行时不是业务文案目标；内部画板直改在精确身份与源码定位验收之前保持关闭。发现旧补丁时，先备份与审查，再决定迁移，不得随升级直接移除。
+## 11. Prota 产品 UI 规范与自审（必读）
+
+- 对 **Prota 产品自身 UI**（Portal 首页、Agent 工作台、设置、分享、PRD、流程图外壳、无限画布编辑器工具层）做设计、开发、改版或评审前，先读 `docs/prota-ui-guidelines.md`；当前设计债务与迁移边界见 `docs/prota-ui-audit-2026-11-10.md`。
+- 新 UI 默认复用根 Token、现有产品组件和交互范式。新增另一套强调色/按钮/弹窗、重复的常驻侧栏、无意义说明文字或末尾 `!important` 补丁时，必须给出必要性并消除冲突。
+- 开发完成后必须执行规范第 7 节 **Review → 修复 → 复检**：记录 P0/P1/P2 证据，修复 P0/P1，检查实际渲染、重要状态、键盘操作与适用视口。只做静态代码检查不得宣称 UI 已通过。
+- 用户说“UI 不好看”“不统一”“按规范 review / 优化”时，直接按第 7 节对**本次涉及的产品 UI** 自审与修复，输出差异、修改文件和验证结果；不只给口头建议。
+- 本规范**不强制套用于用户生成的业务 Demo、画板 HTML/CSS/JS、品牌模板**。这类内容仍按用户指令和所选设计系统自主设计；产品 UI 调整不得改动历史业务页面、破坏 iframe 样式隔离、版本独立和静态分享。
+- UI 实现以 `design-system/product.tokens.json` 为唯一 Token 源，组件参考 `portal/ui/components.css`，交互预览见 `portal/ui/showcase.html`。修改 Token 后运行 `npm run ui:tokens`，不要直接编辑生成文件。完整架构说明见 `design-system/README.md`。
+- 产品 UI PR 必须运行 `npm run ui:tokens:check`、`npm run ui:test` 与增量 `npm run ui:lint -- --base <base-ref>`；可见 UI 变更还需运行 `npm run ui:browser`，对实际功能页面补充截图和状态/交互回归。自动检查只覆盖规则子集，不代替视觉评审。

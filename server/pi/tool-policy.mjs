@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { webSearchToolPattern } from './web-search.mjs';
 
 const aliases = { Read: 'read', Write: 'write', Edit: 'edit', Glob: 'find', Grep: 'grep',
     Bash: process.platform === 'win32' ? 'powershell' : 'bash', AskUserQuestion: 'ask_user', Skill: 'read' };
@@ -68,6 +69,31 @@ export function validatePolicy(policy) {
 
 export function evaluateTool(policy, toolName, input = {}, grants = new Set()) {
     if (!isToolAllowed(policy, toolName)) return { action: 'deny', reason: 'Tool is not allowed for this run' };
+    if (policy.webSearchEnabled && toolMatches(webSearchToolPattern, toolName)) {
+        if (toolName.endsWith('__web_search')) {
+            input.proxy = '';
+            delete input.provider;
+            input.includeContent = false;
+            return { action: 'allow' };
+        }
+        if (toolName.endsWith('__fetch_content')) {
+            if (input.url === '') delete input.url;
+            if (Array.isArray(input.urls)) input.urls = input.urls.filter(value => value !== '');
+            const urls = [input.url, ...(Array.isArray(input.urls) ? input.urls : [])].filter(value => value !== undefined);
+            if (!urls.length || !urls.every(value => {
+                try {
+                    const url = new URL(value);
+                    return /^https?:\/\//i.test(value) && !url.username && !url.password;
+                } catch { return false; }
+            })) return { action: 'deny', reason: 'Web reading requires public HTTP(S) URLs without credentials' };
+            delete input.forceClone;
+            input.proxy = '';
+            if (input.mode !== 'raw') input.mode = 'readable';
+            return { action: 'allow' };
+        }
+        if (toolName.endsWith('__get_search_content')) return { action: 'allow' };
+        return { action: 'deny', reason: 'Unknown web tool' };
+    }
     const edits = toolName === 'write' || toolName === 'edit';
     const shell = toolName === 'bash' || toolName === 'powershell';
     const remote = toolName.startsWith('mcp__');
@@ -77,7 +103,7 @@ export function evaluateTool(policy, toolName, input = {}, grants = new Set()) {
             target = physicalPath(path.resolve(policy.workspaceRoot, input.path || '.'));
             const roots = edits ? [policy.workspaceRoot] : [policy.workspaceRoot, ...(policy.readRoots || [])];
             if (!roots.some(root => inside(physicalPath(root), target))) return { action: 'deny', reason: 'File path is outside the allowed workspace' };
-            if (target.split(path.sep).some(part => /^(?:\.env(?:\..*)?|auth\.json|agent-provider-config\.json|\.ssh|\.aws|pi-runtime|pi-sessions|agent-sessions)$/i.test(part))) {
+            if (target.split(path.sep).some(part => /^(?:\.env(?:\..*)?|auth\.json|agent-provider-config\.json|web-search(?:-settings)?\.json|\.ssh|\.aws|pi-runtime|pi-sessions|agent-sessions)$/i.test(part))) {
                 return { action: 'deny', reason: 'Sensitive configuration and session files are not ordinary task files' };
             }
         } catch (error) { return { action: 'deny', reason: error.message }; }

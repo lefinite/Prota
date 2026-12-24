@@ -20,7 +20,7 @@ try{
  const sourcePort=page.locator('[data-node-id=a][data-connection-port=right]');await sourcePort.waitFor();assert.equal(Number(await sourcePort.getAttribute('cx')),240);assert.equal(Number(await sourcePort.getAttribute('cy')),130);await sourcePort.click();
  await page.locator('.node[data-id=b]').hover();await page.waitForFunction(()=>document.querySelector('.node[data-id=b]')?.classList.contains('connection-target'));await page.locator('[data-node-id=b][data-connection-port=left]').click();assert.equal((await state()).edges.length,1);assert.equal((await state()).edges[0].fromPort,'right');assert.equal((await state()).edges[0].toPort,'left');
  // Selected lines have direct style choices, no endpoint or business-type dropdowns.
- assert.equal(await page.locator('#connection-tools select').count(),0);
+ assert.equal(await page.getByRole('combobox',{name:'线条粗细'}).count(),1);
  assert.equal(await page.locator('.canvas-connection-legend').count(),0);
  await page.getByRole('button',{name:'恢复自动连接',exact:true}).click();
  assert.equal((await state()).edges[0].fromPort,'auto');assert.equal((await state()).edges[0].toPort,'auto');
@@ -34,10 +34,23 @@ try{
    const tools=await page.locator('#connection-tools').boundingBox();assert.ok(tools.x>=0&&tools.x+tools.width<=390,'toolbar stays in narrow viewport');
    await page.screenshot({path:'/tmp/prota-connections-mobile.png'});await page.setViewportSize({width:1440,height:1000});
  }
+ // Width remains the chosen width while selected, after undo and after reload.
+ const widthControl=page.getByRole('combobox',{name:'线条粗细'});
+ await widthControl.selectOption('6');await page.waitForFunction(()=>document.querySelector('.connection-line')?.getAttribute('stroke-width')==='6');
+ assert.equal((await state()).edges[0].strokeWidth,6);
+ await page.keyboard.press('Tab');await page.keyboard.press('ControlOrMeta+z');
+ await page.waitForFunction(()=>window.protaCanvas.getState().edges[0].strokeWidth==null);
+ await widthControl.selectOption('4');await page.waitForFunction(()=>document.querySelector('.connection-line')?.getAttribute('stroke-width')==='4');
+ for(const width of [1440,1024,860]){
+  await page.setViewportSize({width,height:900});await page.waitForTimeout(80);
+  const box=await page.locator('#connection-tools').boundingBox();assert.ok(box.x>=0&&box.x+box.width<=width,'line tools stay in viewport');
+  await page.screenshot({path:`/tmp/prota-line-tools-${width}.png`});
+ }
+ await page.setViewportSize({width:1440,height:1000});
  // Even a line without a label supports direct double-click editing.
  const emptyPoint=await page.locator('.connection-hit').evaluate(el=>{const p=el.getPointAtLength(el.getTotalLength()/2),q=new DOMPoint(p.x,p.y).matrixTransform(el.getScreenCTM());return {x:q.x,y:q.y};});await page.mouse.dblclick(emptyPoint.x,emptyPoint.y);
  await page.getByRole('textbox',{name:'在线编辑连线文字'}).fill('验证成功 → 继续');await page.keyboard.press('Enter');await page.getByRole('button',{name:'橙色虚线',exact:true}).click();assert.equal((await state()).edges[0].label,'验证成功 → 继续');assert.equal((await state()).edges[0].kind,'exception');await page.keyboard.press('Escape');await save();
- await page.reload();assert.equal((await state()).edges[0].kind,'exception');await page.waitForFunction(()=>window.protaCanvas.connections.getRoutes().length===1);
+ await page.reload();assert.equal((await state()).edges[0].kind,'exception');assert.equal((await state()).edges[0].strokeWidth,4);await page.waitForFunction(()=>window.protaCanvas.connections.getRoutes().length===1);
  // Keyboard deletion works after selecting a connection directly.
  const connectionPoint=()=>page.locator('.connection-hit').evaluate(el=>{const p=el.getPointAtLength(el.getTotalLength()/2),q=new DOMPoint(p.x,p.y).matrixTransform(el.getScreenCTM());return {x:q.x,y:q.y};});
  let keyboardLine=await connectionPoint();await page.mouse.click(keyboardLine.x,keyboardLine.y);assert.equal(await page.evaluate(()=>window.protaCanvas.connections.getSelection()),(await state()).edges[0].id);await page.keyboard.press('Delete');assert.equal((await state()).edges.length,0,'Delete removes the selected connection');await page.keyboard.press('ControlOrMeta+z');assert.equal((await state()).edges.length,1,'undo restores the deleted connection');
@@ -72,8 +85,11 @@ try{
  assert.equal((await state()).edges[0].toPort,'auto');assert.equal((await state()).edges[0].toInstanceId,'obstacle');assert.equal((await state()).edges[0].id,originalId);
  await page.getByRole('button',{name:'撤销',exact:true}).click();assert.equal((await state()).edges[0].toInstanceId,'b');
  // Drag near a dot to pin a side; reversing and resetting remain undoable.
+ await page.waitForFunction(()=>Number(document.querySelector('[data-connection-end=to]')?.getAttribute('cx'))===1100);
  const destination=await page.locator('.node[data-id=b]').boundingBox();
- await page.locator('[data-connection-end=to]').dragTo(page.locator('.node[data-id=b]'),{targetPosition:{x:destination.width/2,y:10}});
+ const endpoint=await page.locator('[data-connection-end=to]').boundingBox();
+ // Use real pointer coordinates: the magnetic port intentionally overlays this drop location.
+ await page.mouse.move(endpoint.x+endpoint.width/2,endpoint.y+endpoint.height/2);await page.mouse.down();await page.mouse.move(destination.x+destination.width/2,destination.y+10,{steps:6});await page.mouse.up();
  assert.equal((await state()).edges[0].toPort,'top');assert.equal((await state()).edges[0].toInstanceId,'b');
  await page.getByRole('button',{name:'反向',exact:true}).click();assert.equal((await state()).edges[0].fromInstanceId,'b');assert.equal((await state()).edges[0].fromPort,'top');
  await page.getByRole('button',{name:'撤销',exact:true}).click();assert.equal((await state()).edges[0].toPort,'top');

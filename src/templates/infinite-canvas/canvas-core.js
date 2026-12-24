@@ -80,6 +80,10 @@
       map.set(n.id, n);
       for (const key of ["x", "y", "width", "height"]) if (!Number.isFinite(n[key]) || Math.abs(n[key]) > 1e7) throw Error("画布坐标无效");
       if (n.width < 16 || n.height < 16) throw Error("画布尺寸无效");
+      // Same flowchart contract as CanvasDomain, for runtimes that start without it.
+      if ("flowShape" in n && (n.type !== "rect" || !(root.CanvasFlowShapes?.KINDS || []).includes(n.flowShape))) throw Error("流程图形状无效");
+      if ("strokeColor" in n && !(typeof n.strokeColor === "string" && /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(n.strokeColor))) throw Error("描边颜色无效");
+      if ("strokeWidth" in n && !(Number.isFinite(n.strokeWidth) && n.strokeWidth >= 0.5 && n.strokeWidth <= 10)) throw Error("描边宽度无效");
     }
     for (const n of state.nodes) {
       let p = n;
@@ -111,7 +115,48 @@
     const y = handle.includes("n") ? base.y + base.height - height : handle.includes("s") ? base.y : base.y + (base.height - height) / 2;
     return items.map((n) => ({ id: n.id, x: x + (n.x - base.x) * sx, y: y + (n.y - base.y) * sy, width: n.width * sx, height: n.height * sy }));
   }
-  function placeOverlay({ anchor, width, height, viewport, obstacles = [], placement = "toolbar", margin = 12, gap = 18 }) {
+  // Snap only the edges controlled by the resize handle; the opposite anchor stays fixed.
+  function snapResize(base, items, handle, dx, dy, targets, { zoom = 1, keepRatio = false, widthOnly = false } = {}) {
+    const resize = (x, y) => resizeSelection(base, items, handle, x, y, keepRatio);
+    let nodes = resize(dx, dy);
+    const box = bounds(nodes), limit = 6 / zoom;
+    const edgeX = handle.includes("w") ? "w" : handle.includes("e") ? "e" : null;
+    const edgeY = widthOnly ? null : handle.includes("n") ? "n" : handle.includes("s") ? "s" : null;
+    const edge = (b, axis) => axis === "x" ? b.x + (edgeX === "e" ? b.width : 0) : b.y + (edgeY === "s" ? b.height : 0);
+    const candidates = {};
+    for (const axis of ["x", "y"]) {
+      if (!(axis === "x" ? edgeX : edgeY)) continue;
+      let best = limit;
+      const size = axis === "x" ? "width" : "height";
+      for (const target of targets) {
+        for (const value of [target[axis], target[axis] + target[size] / 2, target[axis] + target[size]]) {
+          const distance = Math.abs(value - edge(box, axis));
+          if (distance >= best) continue;
+          let x = dx, y = dy;
+          if (axis === "x") x = value - (edgeX === "w" ? base.x : base.x + base.width);
+          else y = value - (edgeY === "n" ? base.y : base.y + base.height);
+          if (keepRatio) {
+            const scale = axis === "x" ? 1 + x / base.width * (edgeX === "w" ? -1 : 1) : 1 + y / base.height * (edgeY === "n" ? -1 : 1);
+            x = (scale - 1) * base.width * (edgeX === "w" ? -1 : 1);
+            y = (scale - 1) * base.height * (edgeY === "n" ? -1 : 1);
+          }
+          const next = resize(x, y);
+          // A minimum-size clamp must not display a guide the edge cannot reach.
+          if (Math.abs(edge(bounds(next), axis) - value) > 0.001) continue;
+          best = distance;
+          candidates[axis] = { x, y, value, distance, nodes: next };
+        }
+      }
+    }
+    if (keepRatio) {
+      const nearest = Object.values(candidates).sort((a, b) => a.distance - b.distance)[0];
+      if (nearest) nodes = nearest.nodes;
+    } else nodes = resize(candidates.x?.x ?? dx, candidates.y?.y ?? dy);
+    const finalBox = bounds(nodes);
+    const guides = Object.entries(candidates).filter(([axis, candidate]) => Math.abs(edge(finalBox, axis) - candidate.value) < 0.001).map(([axis, candidate]) => [axis, candidate.value]);
+    return { nodes, guides };
+  }
+  function placeOverlay({ anchor, width, height, viewport, obstacles = [], placement = "toolbar", margin = 12, gap = 18, adjacent = false }) {
     const limitX = Math.max(margin, viewport.width - width - margin), limitY = Math.max(margin, viewport.height - height - margin);
     const clamp = (x, y) => ({ x: Math.max(margin, Math.min(limitX, x)), y: Math.max(margin, Math.min(limitY, y)), width, height });
     const cx = anchor.x + (anchor.width - width) / 2, cy = anchor.y + (anchor.height - height) / 2;
@@ -119,7 +164,7 @@
     const overlap = (a, b) => Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x)) * Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y));
     const padded = { x: anchor.x - 7, y: anchor.y - 25, width: anchor.width + 14, height: anchor.height + 32 };
     let best = null, score = Infinity;
-    for (const name of placement === "popover" ? ["right", "left", "below", "above"] : ["above", "below", "left", "right"]) {
+    for (const name of adjacent ? ["above", "below"] : placement === "popover" ? ["right", "left", "below", "above"] : ["above", "below", "left", "right"]) {
       const rect = candidates[name], cost = overlap(rect, padded) * 3 + obstacles.reduce((sum, item) => {
         const area = overlap(rect, item);
         return sum + (area ? 1e9 + area : 0);
@@ -130,7 +175,7 @@
       }
       if (cost === 0) break;
     }
-    if (score > 0) {
+    if (score > 0 && !adjacent) {
       const xs = [margin, (viewport.width - width) / 2, limitX];
       const ys = [margin, 70, (viewport.height - height) / 2, viewport.height - height - 92, ...obstacles.flatMap((o) => [o.y - height - gap, o.y + o.height + gap])];
       for (const x of xs) for (const y of ys) {
@@ -146,19 +191,35 @@
     }
     return best;
   }
+  // Shared click-to-apply palette for all canvas color controls.
+  const COLOR_PRESETS = ['#71829b','#3b4a63','#1f2937','#3e63dd','#0ea5e9','#12a594','#bd7327','#f5a524','#e5484d','#d6409f','#8e4ec6'];
+  function colorGrid({ label, value, presets = COLOR_PRESETS, onInput, onCommit }) {
+    const grid = document.createElement('div'); grid.className = 'color-grid';
+    for (const color of presets) {
+      const button = document.createElement('button'); button.type = 'button'; button.className = 'color-swatch';
+      button.dataset.color = color; button.style.setProperty('--swatch', color);
+      button.setAttribute('aria-label', label + ' ' + color); button.setAttribute('aria-pressed', String(value === color));
+      button.onclick = () => onCommit(color); grid.append(button);
+    }
+    const custom = document.createElement('label'); custom.className = 'color-swatch color-custom'; custom.title = '自定义颜色';
+    custom.classList.toggle('is-active', !presets.includes(value));
+    const input = document.createElement('input'); input.type = 'color'; input.value = value || '#ffffff'; input.setAttribute('aria-label', '自定义' + label);
+    input.oninput = () => onInput(input.value); input.onchange = () => onCommit(input.value);
+    custom.append(input); grid.append(custom); return grid;
+  }
   function mergeDocuments(base, local, remote) {
     const conflicts = new Set();
     const normalize = value => Array.isArray(value) ? value.map(normalize) : value && typeof value === "object" ? Object.fromEntries(Object.keys(value).sort().map(key => [key, normalize(value[key])])) : value;
     const equal = (a, b) => JSON.stringify(normalize(a)) === JSON.stringify(normalize(b));
     const duplicateValue = value => value === undefined ? undefined : copy(value);
     const own = (object, key) => object && Object.hasOwn(object, key) ? object[key] : undefined;
-    function mergeValue(before, ours, theirs, conflictId) {
+    function mergeValue(before, ours, theirs, conflictId, atomic = false) {
       if (equal(ours, before)) return duplicateValue(theirs);
       if (equal(theirs, before) || equal(ours, theirs)) return duplicateValue(ours);
-      if (ours && theirs && typeof ours === "object" && typeof theirs === "object" && !Array.isArray(ours) && !Array.isArray(theirs)) {
+      if (!atomic && ours && theirs && typeof ours === "object" && typeof theirs === "object" && !Array.isArray(ours) && !Array.isArray(theirs)) {
         const result = Object.create(null);
         for (const key of new Set([...Object.keys(before || {}), ...Object.keys(ours), ...Object.keys(theirs)])) {
-          const value = mergeValue(own(before, key), own(ours, key), own(theirs, key), conflictId);
+          const value = mergeValue(own(before, key), own(ours, key), own(theirs, key), conflictId, key === 'pinnedState');
           if (value !== undefined) result[key] = value;
         }
         return result;
@@ -192,7 +253,7 @@
     validate(result);
     return { state: result, conflicts: [...conflicts] };
   }
-  const api = { copy, uid, descendants, roots, locked, bounds, duplicate, duplicateEdges, reparent, validate, resizeSelection, placeOverlay, mergeDocuments };
+  const api = { copy, uid, descendants, roots, locked, bounds, duplicate, duplicateEdges, reparent, validate, resizeSelection, snapResize, placeOverlay, colorGrid, COLOR_PRESETS, mergeDocuments };
   root.CanvasCore = api;
   if (typeof module !== "undefined") module.exports = api;
 })(globalThis);

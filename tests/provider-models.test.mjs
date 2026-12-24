@@ -47,6 +47,23 @@ test('Anthropic 使用原生鉴权并完整获取分页', async () => {
     assert.equal(new URL(calls[1]).searchParams.get('after_id'), 'first');
 });
 
+test('Gemini API 保留对话模型，使用原生鉴权和分页', async () => {
+    const calls = [];
+    const result = await discoverProviderModels({ ...config, baseURL: 'https://generativelanguage.googleapis.com/v1beta', apiType: 'google-generative-ai' }, {}, async (url, options) => {
+        calls.push(url);
+        assert.equal(options.headers['x-goog-api-key'], 'test-key');
+        assert.equal(options.headers.Authorization, undefined);
+        return calls.length === 1 ? response({
+            models: [{ name: 'models/gemini-first', supportedGenerationMethods: ['generateContent'] },
+                { name: 'models/embedding-only', supportedGenerationMethods: ['embedContent'] }],
+            nextPageToken: 'continue'
+        }) : response({ models: [{ name: 'models/gemini-last' }] });
+    });
+    assert.equal(calls[0], 'https://generativelanguage.googleapis.com/v1beta/models');
+    assert.equal(new URL(calls[1]).searchParams.get('pageToken'), 'continue');
+    assert.deepEqual(result.models, ['gemini-first', 'gemini-last']);
+});
+
 test('HTML、错误结构、重复分页、超时不伪装为成功', async () => {
     for (const fetcher of [async()=>new Response('<html>bad</html>'),async()=>response({error:'bad'}),async()=>response({data:[{id:'a'}],has_more:true,last_id:'a'}),async()=>{throw new DOMException('timeout','TimeoutError');}]) {
         assert.equal((await discoverProviderModels(config, {}, fetcher)).ok, false);
@@ -63,21 +80,40 @@ test('模板 JSON 与离线回退同步', () => {
 const shellSource = readFileSync(new URL('../portal/shell.js',import.meta.url),'utf8');
 const fetchMethod = shellSource.slice(shellSource.indexOf('    async fetchAgentModels()'),shellSource.indexOf('\n    clearIframeSelection()'));
 const fetchModels = vm.runInNewContext(`({${fetchMethod}}).fetchAgentModels`);
-function editor(api) {
-    const target = {id:'draft',model:'keep-model',models:['old-model']};
-    const form = {...config};
-    return { target, form, agentApi:{fetchModels:api}, getSelectedProvider(){return this.target;},getAgentConfigDraft(){return {...this.form};},
-        getAgentModelFormValue(){return this.target.model;}, unifiedSettings:{userTouched:new Set(),refreshDirty(){}},renderAgentControls(){},renderAgentModelPicker(){},showToast(){} };
+function setupEditor(api) {
+    const target = { id: 'draft', model: 'keep-model', models: ['old-model'] };
+    const view = {
+        target, form: { ...config }, offers: [], feedback: [],
+        agentApi: { fetchModels: api },
+        getSelectedProvider() { return this.target; },
+        getAgentConfigDraft() { return { ...this.form }; },
+        unifiedSettings: {
+            root: { hidden: false },
+            connections: { editing: true },
+        },
+        renderAgentControls() {},
+        showToast() {}
+    };
+    view.unifiedSettings.connections.offerModels = models => view.offers.push([...models]);
+    view.unifiedSettings.setFeedback = (...args) => view.feedback.push(args);
+    return view;
 }
-test('拉取更新草稿，保留选中模型，切换期间不污染新配置', async () => {
-    const view = editor(async()=>({ok:true,models:['new-model']}));
+test('拉取只展示候选模型，切换或失败时不修改草稿', async () => {
+    const view = setupEditor(async () => ({ ok: true, models: ['new-model', 'new-model'] }));
     await fetchModels.call(view);
-    assert.equal(view.target.model,'keep-model'); assert.deepEqual([...view.target.models],['new-model']);
-    assert.equal(view.unifiedSettings.userTouched.has('models'),true);
-    let done; const switching = editor(()=>new Promise(resolve=>{done=resolve;}));
-    const pending=fetchModels.call(switching); switching.target={model:'another',models:['another']};
-    done({ok:true,models:['wrong']});await pending;
-    assert.deepEqual(switching.target.models,['another']);
-    const failed=editor(async()=>{throw new Error('bad');}); await fetchModels.call(failed);
-    assert.deepEqual(failed.target.models,['old-model']);
+    assert.deepEqual(view.offers, [['new-model']]);
+    assert.equal(view.target.model, 'keep-model');
+    assert.deepEqual(view.target.models, ['old-model']);
+    let done;
+    const switching = setupEditor(() => new Promise(resolve => { done = resolve; }));
+    const pending = fetchModels.call(switching);
+    switching.target = { model: 'another', models: ['another'] };
+    done({ ok: true, models: ['wrong'] });
+    await pending;
+    assert.deepEqual(switching.target.models, ['another']);
+    assert.deepEqual(switching.offers, []);
+    const failed = setupEditor(async () => { throw new Error('bad'); });
+    await fetchModels.call(failed);
+    assert.deepEqual(failed.target.models, ['old-model']);
+    assert.match(failed.feedback.at(-1)[0], /手动添加模型/);
 });

@@ -1,3 +1,11 @@
+import { requestTemplateCreation } from './modules/template-create/index.js';
+import { initSidebarLayout } from './modules/sidebar/layout.js';
+import { editRequest, editScope, verifyPreview } from './modules/copy-edits/index.js';
+import { sessionIndicator, groupSessionsByPage, sessionPageGroupKey } from './agent/session-list.js';
+import { filterPageTree, normalizePageSearch } from './modules/page-search/index.js';
+import { ModelLibrary, ownModelOptions } from './agent/model-library.js';
+import { renderModelMenu } from './agent/model-menu.js';
+import { applyAgentTheme, loadAgentThemeConfig } from './agent/theme.js';
 import { MagpieController, MAGPIE_ID, isMagpie, statusText, applyBindingView, effectiveReasoningConfig } from './agent/magpie.js';
 import { requestPiChoice, flattenPiTree } from './agent/pi-session-dialog.js';
 import { PreviewController } from './preview/controller.js';
@@ -10,15 +18,16 @@ import { resumePreview } from './preview/resume.js';
 import { getReasoningCapability, getReasoningSelection } from './agent/reasoning.js';
 import { ShareManager } from './modules/sharing/manager.js';
 import { UnifiedSettings } from './modules/settings/index.js';
-import { formatShareText, prepareShareDraft } from './modules/sharing/copy.js';
+import { formatShareText, prepareShareDraft, passwordShareUrl } from './modules/sharing/copy.js';
 import { requestShareOptions } from './modules/sharing/dialog.js';
-import { showShareProgress } from './modules/sharing/progress.js';
+import { showShareProgress, readShareResult } from './modules/sharing/progress.js';
 import { renderShareNavigation } from './modules/sharing/navigation.js';
 import { downloadPageArchive } from './modules/sharing/download.js';
 import { VercelConnection } from './modules/settings/vercel.js';
-import { PRDModule } from './modules/prd/index.js?v=20261028-markdown-editor-v15';
+import { PRDModule } from './modules/prd/index.js?v=20261106-editor-selection';
 import { DrawioModule } from './modules/drawio/index.js?v=20260701-xmind-v8';
 import { MindmapModule } from './modules/mindmap/index.js?v=20260701-xmind-v12';
+import { TrackingReview } from './modules/tracking/index.js';
 
 let workspaceMetadata = null;
 if (location.protocol !== 'file:' && !window.__READIFY_SHARE__) {
@@ -135,17 +144,18 @@ class DemoShell {
         this.skillStatusFilter = 'enabled';
         this.skillSearchQuery = '';
         this.newPageStyleId = 'default';
-        this.newPageFrameworkId = 'ant-design-skill';
+        // No framework or style is selected by default. Clear any legacy cached
+        // selection so stale preferences can never leak into a later agent run.
+        this.newPageFrameworkId = null;
+        this.newPageTemplateKind = 'auto';
         this.newPageTargetDevice = 'infinite-canvas';
         this.newPageStyleDropdownOpen = false;
         this.newPageStyleMenuEl = null;
         this.newPageFrameworkZoomEl = null;
         this.newPageGeneratedPrompt = '';
         try {
-            const storedFramework = window.localStorage.getItem(workspaceStorageKey('readify:pending-framework'));
-            if (NEW_PAGE_WEB_FRAMEWORKS.some((item) => item.id === storedFramework)) {
-                this.newPageFrameworkId = storedFramework;
-            }
+            window.localStorage.removeItem(workspaceStorageKey('readify:pending-framework'));
+            window.localStorage.removeItem(workspaceStorageKey('readify:pending-template'));
         } catch {}
         this.skillImportModalOpen = false;
         this.templateDetailOpen = false;
@@ -173,6 +183,7 @@ class DemoShell {
         this.docDrawerMode = this.isShareMode
             ? 'prd'
             : this.readDocDrawerMode();
+        this.trackingReview = new TrackingReview(this);
         this.docDrawerExpanded = this.docDrawerMode === 'prd';
         this.prdDrawerWidth = this.readPrdDrawerWidth();
         if (Number.isFinite(this.prdDrawerWidth)) {
@@ -221,8 +232,12 @@ class DemoShell {
         this.feedbackItems = [];
         this.pendingFeedbackItem = null;
 
-        this.agentDebugMode = new URLSearchParams(window.location.search).has('agentDebug');
-        this.agentApiBase = 'http://127.0.0.1:8081';
+        const launchParams = new URLSearchParams(window.location.search);
+        this.agentDebugMode = launchParams.has('agentDebug');
+        const launchAgentPort = Number(launchParams.get('agentPort'));
+        const agentPort = Number.isInteger(launchAgentPort) && launchAgentPort > 0 && launchAgentPort <= 65535
+            ? launchAgentPort : 8081;
+        this.agentApiBase = `http://${window.location.hostname === 'localhost' ? 'localhost' : '127.0.0.1'}:${agentPort}`;
         this.agentApi = new ReadifyAgent.ApiClient({ baseURL: this.agentApiBase });
         this.agentProviderPresets = AGENT_PROVIDER_PRESET_FALLBACK;
         this.agentAvailableSkills = AGENT_SKILL_FALLBACK;
@@ -230,10 +245,16 @@ class DemoShell {
         this.agentAvailableCommands = AGENT_COMMAND_FALLBACK;
         this.agentSdkInfo = null;
         this.agentSessionId = this.readAgentStorage('session-id', null);
+        if (!this.isShareMode) this.pruneAgentSessionHistoryCache();
         this.agentSessionProviderConfig = null;
         this.agentSessionScope = 'page';
         this.agentSessionsList = [];
+        this.agentSessionReadStatuses = this.readAgentStorage('read-statuses', this.readAgentStorage('read-completions', {})) || {};
+        this.agentSessionStatusBaselineAt = this.readAgentStorage('status-baseline-at', null) || Date.now();
+        this.writeAgentStorage('status-baseline-at', this.agentSessionStatusBaselineAt);
         this.agentSessionSearch = '';
+        this.agentSessionSort = this.readAgentStorage('session-sort', 'updated') === 'created' ? 'created' : 'updated';
+        this.agentSessionGroupMode = this.readAgentStorage('session-group-mode', 'time') === 'page' ? 'page' : 'time';
         this.agentSessionPageSize = 30;
         this.agentSessionNextCursor = null;
         this.agentSessionHasMore = false;
@@ -242,6 +263,7 @@ class DemoShell {
         this._agentSessionSearchTimer = null;
         this.agentWorkbenchOpen = this.isShareMode ? false : this.readAgentStorage('workbench-open', false);
         this.agentPanelWidth = this.readAgentStorage('panel-width', 660);
+        applyAgentTheme(loadAgentThemeConfig());
         this._agentResizeState = null;
         this._resizeAnimationFrame = null;
         this.agentConfigModalOpen = false;
@@ -277,7 +299,7 @@ class DemoShell {
         this.agentTestingConnection = false;
         this.agentFetchingModels = false;
         this.agentAttachments = [];
-        this.agentAttachmentLimit = 4;
+        this.agentAttachmentLimit = 9;
         this.agentAttachmentMaxBytes = 8 * 1024 * 1024;
         this.agentAttachmentDragDepth = 0;
         this._agentImageNoticeResolve = null;
@@ -314,6 +336,8 @@ class DemoShell {
         this.pageNavSection = document.getElementById('pageNavSection');
         this.backToProjectsBtn = document.getElementById('backToProjectsBtn');
         this.pageListEl = document.getElementById('pageList');
+        this.pageSearchInput = document.getElementById('pageSearchInput');
+        this.pageSearchClear = document.getElementById('pageSearchClear');
         this.addPageBtn = document.getElementById('addPageBtn');
         this.addFolderBtn = document.getElementById('addFolderBtn');
         this.pageDragState = null;
@@ -358,6 +382,7 @@ class DemoShell {
         this.prdExpandBtn = document.getElementById('prdExpandBtn');
         this.prdDrawerResizeHandle = document.getElementById('prdDrawerResizeHandle');
         this.docVisibilityBtn = document.getElementById('docVisibilityBtn');
+        this.docToggleHome = this.docVisibilityBtn?.parentElement;
         this.shareMenuWrapper = document.getElementById('shareMenuWrapper');
         this.shareMenuTrigger = document.getElementById('shareMenuTrigger');
         this.shareMenu = document.getElementById('shareMenu');
@@ -391,9 +416,6 @@ class DemoShell {
         this.agentModelLabel = document.getElementById('agentModelLabel');
         this.agentModelDropdown = document.getElementById('agentModelDropdown');
         this.agentModelDropdownOpen = false;
-        this.agentReasoningToggle = document.getElementById('agentReasoningToggle');
-        this.agentReasoningLabel = document.getElementById('agentReasoningLabel');
-        this.agentReasoningDropdown = document.getElementById('agentReasoningDropdown');
         this.agentPermissionToggle = document.getElementById('agentPermissionToggle');
         this.agentPermissionLabel = document.getElementById('agentPermissionLabel');
         this.agentPermissionDropdown = document.getElementById('agentPermissionDropdown');
@@ -405,9 +427,7 @@ class DemoShell {
         this.agentNewSessionBtn = document.getElementById('agentNewSessionBtn');
         this.agentSessionDrawerToggle = document.getElementById('agentSessionDrawerToggle');
         this.agentSessionSearchInput = document.getElementById('agentSessionSearchInput');
-        this.agentSessionSearchToggle = document.getElementById('agentSessionSearchToggle');
         this.agentSessionSidebarHeader = document.getElementById('agentSessionSidebarHeader');
-        this.agentSessionSearchOpen = false;
         this.agentSessionList = document.getElementById('agentSessionList');
         this.agentTimeline = document.getElementById('agentTimeline');
         this.agentImagePreviewModal = document.getElementById('agentImagePreviewModal');
@@ -443,7 +463,6 @@ class DemoShell {
         this.agentSdkOptionsStatus = document.getElementById('agentSdkOptionsStatus');
         this.agentTestConnectionBtn = document.getElementById('agentTestConnectionBtn');
         this.agentCheckBalanceBtn = document.getElementById('agentCheckBalanceBtn');
-        this.agentFetchModelsBtn = document.getElementById('agentFetchModelsBtn');
         this.agentPresetDocsBtn = document.getElementById('agentPresetDocsBtn');
         this.agentConnectionTestResultEl = document.getElementById('agentConnectionTestResult');
         this.agentBalanceResultEl = document.getElementById('agentBalanceResult');
@@ -481,6 +500,7 @@ class DemoShell {
         this.agentImageNoticeRemember = document.getElementById('agentImageNoticeRemember');
         this.agentAttachmentBar = document.getElementById('agentAttachmentBar');
         this.agentPrdContextBar = document.getElementById('agentPrdContextBar');
+        this.agentCanvasContextBar = document.getElementById('agentCanvasContextBar');
         this.agentSendBtn = document.getElementById('agentSendBtn');
 
         // Version panel elements
@@ -513,6 +533,7 @@ class DemoShell {
         this.homeTrashCountEl = document.getElementById('homeTrashCount');
         this.projectSearchInput = document.getElementById('projectSearchInput');
         this.templateGridEl = document.getElementById('templateGrid');
+        document.getElementById('createTemplateBtn')?.addEventListener('click', (event) => this.createProductTemplate(event.currentTarget));
         this.templateDeviceFilterEl = document.getElementById('templateDeviceFilter');
         this.mobileTemplateCountEl = document.getElementById('mobileTemplateCount');
         this.webTemplateCountEl = document.getElementById('webTemplateCount');
@@ -632,6 +653,7 @@ class DemoShell {
             folderName: String(raw.folderName || params.get('folderName') || '').trim(),
             shareType,
             generatedAt: String(raw.generatedAt || '').trim(),
+            canvasEntryPath: typeof raw.canvasEntryPath === 'string' ? raw.canvasEntryPath : null,
             annotations: Array.isArray(raw.annotations) ? raw.annotations : null,
             prdContent: typeof raw.prdContent === 'string' ? raw.prdContent : null,
             prdPath: typeof raw.prdPath === 'string' ? raw.prdPath : null,
@@ -1157,7 +1179,7 @@ class DemoShell {
                 order: Number(page.order) || 0
             }))
         };
-        const response = await fetch('http://localhost:8080/api/page-structure', {
+        const response = await fetch('/api/page-structure', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
@@ -1350,6 +1372,7 @@ class DemoShell {
             this.agentSessionsList = this.getCachedAgentSessionList();
         }
         this.applyShareModeChrome();
+        initSidebarLayout(this);
         this.applyAgentPanelWidth();
 
         if (this.isShareMode) {
@@ -1748,13 +1771,9 @@ class DemoShell {
     }
 
     closeAgentInlineDropdowns({ except = null } = {}) {
-        if (except !== 'reasoning' && this.agentReasoningDropdownOpen) {
-            this.agentReasoningDropdownOpen = false;
-            this.agentReasoningDropdown.hidden = true;
-            this.agentReasoningToggle.setAttribute('aria-expanded', 'false');
-        }
         if (except !== 'model' && this.agentModelDropdownOpen) {
             this.agentModelDropdownOpen = false;
+            this.agentModelToggle?.setAttribute('aria-expanded', 'false');
             if (this.agentModelDropdown) this.agentModelDropdown.hidden = true;
         }
         if (except !== 'permission' && this.agentPermissionDropdownOpen) {
@@ -1768,7 +1787,7 @@ class DemoShell {
         if (!target) return;
         const insideModel = Boolean(target.closest('.agent-model-selector-anchor'));
         const insidePermission = Boolean(target.closest('.agent-permission-selector-anchor'));
-        const except = target.closest('.agent-reasoning-anchor') ? 'reasoning' : insideModel ? 'model' : insidePermission ? 'permission' : null;
+        const except = insideModel ? 'model' : insidePermission ? 'permission' : null;
         this.closeAgentInlineDropdowns({ except });
     }
 
@@ -2245,9 +2264,31 @@ class DemoShell {
             }
         });
 
+        this.pageSearchInput?.addEventListener('input', () => {
+            this.pageActionMenuOpenId = null;
+            this.renderSidebar();
+        });
+        this.pageSearchClear?.addEventListener('click', () => {
+            this.pageSearchInput.value = '';
+            this.renderSidebar();
+            this.pageSearchInput.focus();
+        });
+        this.pageSearchInput?.addEventListener('keydown', (event) => {
+            if (event.isComposing) return;
+            if (event.key === 'Escape') {
+                event.preventDefault();
+                this.pageSearchInput.value = '';
+                this.renderSidebar();
+            } else if (event.key === 'Enter' && normalizePageSearch(this.pageSearchInput.value)) {
+                const firstPage = this.pageListEl?.querySelector('[data-drag-type="page"] .nav-tree-link');
+                if (firstPage) { event.preventDefault(); firstPage.click(); }
+            }
+        });
+
         this.pageListEl?.addEventListener('click', (event) => {
             const folderToggleButton = event.target.closest('[data-folder-toggle]');
             if (folderToggleButton) {
+                if (normalizePageSearch(this.pageSearchInput?.value)) return;
                 event.preventDefault();
                 event.stopPropagation();
                 this.togglePageFolderCollapsed(folderToggleButton.dataset.folderToggle || '');
@@ -2342,7 +2383,7 @@ class DemoShell {
             }
 
             const folderRow = event.target.closest('.nav-tree-link--folder');
-            if (folderRow && this.pageListEl.contains(folderRow)) {
+            if (folderRow && this.pageListEl.contains(folderRow) && !normalizePageSearch(this.pageSearchInput?.value)) {
                 event.preventDefault();
                 this.togglePageFolderCollapsed(folderRow.dataset.id || '');
             }
@@ -2437,7 +2478,38 @@ class DemoShell {
                 this.mainIframe?.contentWindow?.postMessage({ type: 'prota:canvas-fullscreen-state', active: false }, location.origin);
             }
         });
+
+        // Relay Space to the canvas editor while keyboard focus sits in the
+        // Portal (agent panel, sidebars). The canvas only sees key events
+        // aimed at its own document, so pressing Space out here never armed
+        // its pan gesture and the next drag moved objects instead. Editable
+        // targets keep typing spaces; keyup always relays so pan mode can
+        // never get stuck after focus moved again.
+        this.relayCanvasSpaceKey = (event) => {
+            if (event.code !== 'Space' || event.isComposing) return;
+            if (!this.isInfiniteCanvasPage()) return;
+            const frameWindow = this.mainIframe?.contentWindow;
+            if (!frameWindow) return;
+            if (event.type === 'keydown') {
+                const target = event.target;
+                if (target instanceof Element && (target.matches('input,textarea,select') || target.isContentEditable)) return;
+            }
+            try { frameWindow.postMessage({ type: 'prota:canvas-key', code: 'Space', down: event.type === 'keydown' }, location.origin); } catch {}
+        };
+        document.addEventListener('keydown', this.relayCanvasSpaceKey, true);
+        document.addEventListener('keyup', this.relayCanvasSpaceKey, true);
+        document.addEventListener('paste', event => {
+            if (event.defaultPrevented || !this.isInfiniteCanvasPage()) return;
+            const target = event.target;
+            if (target instanceof Element && (target.matches('input,textarea,select') || target.isContentEditable)) return;
+            const token = event.clipboardData?.getData('application/x-prota-canvas');
+            if (!token) return;
+            const frame = this.mainIframe;
+            if (frame?.contentDocument && frame.contentWindow?.protaCanvas?.pasteFromClipboard?.(token)) event.preventDefault();
+        });
+
         this.bindPreviewFrameEvents(this.mainIframe);
+        this.startShortcutBridgeWatchdog();
 
         this.viewportStage?.addEventListener('contextmenu', (event) => {
             this.handleAnnotationContextMenu(event);
@@ -2453,6 +2525,38 @@ class DemoShell {
 
         this.docVisibilityBtn.addEventListener('click', () => {
             this.toggleAnnotationDrawer();
+        });
+        const docTools = document.getElementById('docToolsMenu');
+        if (docTools && this.annotationDrawer) {
+            const fitDocumentActions = () => {
+                const header = this.annotationDrawer.querySelector('.annotation-drawer__header');
+                const tabs = header.querySelector('.doc-tabs');
+                const buttons = [...header.querySelectorAll('.doc-drawer-actions button')]
+                    .filter(button => !button.hidden && button.style.display !== 'none');
+                // Reserve readable title space, the close button and toolbar gaps.
+                const requiredWidth = tabs.scrollWidth + buttons.length * 30 + 140 + 28 + 54;
+                const inline = this.annotationDrawer.clientWidth >= requiredWidth;
+                if (inline !== docTools.classList.contains('is-inline')) {
+                    docTools.classList.toggle('is-inline', inline);
+                    docTools.open = inline;
+                }
+            };
+            this._documentToolbarObserver = new ResizeObserver(fitDocumentActions);
+            this._documentToolbarObserver.observe(this.annotationDrawer);
+            this._documentActionObserver = new MutationObserver(fitDocumentActions);
+            this._documentActionObserver.observe(docTools.closest('.doc-drawer-actions'), {
+                subtree: true, childList: true, attributes: true, attributeFilter: ['hidden', 'style']
+            });
+        }
+        document.addEventListener('click', event => {
+            if (docTools?.open && !docTools.classList.contains('is-inline') && (!docTools.contains(event.target) || event.target.closest('button'))) docTools.open = false;
+        });
+        docTools?.addEventListener('keydown', event => {
+            if (event.key === 'Escape' && !docTools.classList.contains('is-inline')) {
+                docTools.open = false;
+                docTools.querySelector('summary')?.focus();
+                event.stopPropagation();
+            }
         });
 
         this.annotationMarkerLayer?.addEventListener('click', (event) => {
@@ -2694,6 +2798,7 @@ class DemoShell {
             if (e.data.type === 'prota:canvas-selection') {
                 if (e.source !== this.mainIframe?.contentWindow || e.origin !== window.location.origin) return;
                 this.canvasSelection = { projectId: this.activeProjectId, pageId: this.activePageId, version: this.activeVersion, selected: Array.isArray(e.data.selected) ? e.data.selected.slice(0, 100) : [], dirty: Boolean(e.data.dirty) };
+                this.renderAgentCanvasContext();
                 e.source.postMessage({ type: 'prota:canvas-config', readOnly: Boolean(this.isShareMode), pageName: this.getPageRecord()?.name || '' }, e.origin);
                 const documentKey = this.mainIframe.contentDocument;
                 if (this._canvasStatusDocument !== documentKey) { this._canvasStatusDocument = documentKey; this._canvasAgentStatusKey = null; this.syncCanvasAgentStatus(); }
@@ -2707,7 +2812,7 @@ class DemoShell {
             }
             if (e.data.type === 'prota:canvas-open-agent') {
                 if (e.source !== this.mainIframe?.contentWindow || e.origin !== location.origin || this.isShareMode) return;
-                this.focusExistingCanvasAgent(e.source);
+                this.focusExistingCanvasAgent(e.source, e.data.adaptBoardState === true);
                 return;
             }
             if (e.data.type === 'prota:canvas-rename') {
@@ -2794,6 +2899,13 @@ class DemoShell {
                 event.returnValue = '';
             }
         });
+        window.addEventListener('pagehide', () => {
+            this.detachAgentSessionStream();
+            this.agentEventStreamAbortController?.abort();
+        });
+        window.addEventListener('pageshow', event => {
+            if (event.persisted && this.agentRunState?.active) this.attachAgentSessionStream();
+        });
 
         window.addEventListener('resize', this.handleWindowResize);
 
@@ -2816,12 +2928,17 @@ class DemoShell {
             this.closeAgentInlineDropdowns({ except: 'model' });
             this.agentModelDropdownOpen = !this.agentModelDropdownOpen;
             this.renderModelDropdown();
+            if (this.agentModelDropdownOpen) {
+                (this.agentModelDropdown.querySelector('.agent-model-choice.is-active:not(:disabled)') || this.agentModelDropdown.querySelector('button:not(:disabled)'))?.focus();
+                this.refreshModelMenu();
+            }
         });
 
         this.agentModelDropdown?.addEventListener('click', (e) => {
-            if (e.target.closest('[data-magpie-refresh]')) { this.magpieClient?.refresh(true).then(() => this.renderModelDropdown()); return; }
-            const follow = e.target.closest('[data-magpie-policy]'), pinned = e.target.closest('[data-magpie-model]');
-            if (follow || pinned) { this.magpieClient?.choose(follow ? 'follow' : 'pinned', pinned?.dataset.magpieModel); return; }
+            const effort = e.target.closest('[data-reasoning-value]');
+            if (effort) { this.setAgentReasoning(effort.dataset.reasoningValue); return; }
+            const pinned = e.target.closest('[data-magpie-model]');
+            if (pinned) { this.magpieClient?.choose('pinned', pinned.dataset.magpieModel); return; }
 
             const item = e.target.closest('[data-provider-id]');
             const settingsBtn = e.target.closest('[data-action="settings"]');
@@ -2833,58 +2950,29 @@ class DemoShell {
             if (item) {
                 const id = item.dataset.providerId;
                 this.closeAgentInlineDropdowns();
-                this.activateProvider(id);
+                this.activateProvider(id, { model: item.dataset.modelId }).finally(() => this.agentModelToggle.focus());
             }
         });
 
         this.agentModelToggle?.addEventListener('keydown', event => {
             if (!['ArrowDown', 'ArrowUp'].includes(event.key)) return;
-            event.preventDefault(); this.closeAgentInlineDropdowns({ except: 'model' }); this.agentModelDropdownOpen = true; this.renderModelDropdown();
+            event.preventDefault(); this.closeAgentInlineDropdowns({ except: 'model' }); this.agentModelDropdownOpen = true; this.renderModelDropdown(); this.refreshModelMenu();
             const items = this.agentModelDropdown.querySelectorAll('button:not(:disabled)');
             (event.key === 'ArrowUp' ? items[items.length - 1] : items[0])?.focus();
         });
-        this.agentModelDropdown?.addEventListener('input', event => {
-            if (!event.target.matches('.magpie-model-search')) return;
-            const query = event.target.value.trim().toLowerCase();
-            this.agentModelDropdown.querySelectorAll('[data-magpie-model]').forEach(item => { item.hidden = !item.textContent.toLowerCase().includes(query); });
-        });
         this.agentModelDropdown?.addEventListener('keydown', event => {
             if (event.key === 'Escape') { this.closeAgentInlineDropdowns(); this.agentModelToggle.focus(); return; }
-            if (event.key === 'Tab') { this.closeAgentInlineDropdowns(); return; }
+            if (event.key === 'Tab') {
+                setTimeout(() => { if (!this.agentModelDropdown.contains(document.activeElement)) this.closeAgentInlineDropdowns(); }, 0);
+                return;
+            }
             if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
             const items = [...this.agentModelDropdown.querySelectorAll('button:not(:disabled), input')].filter(item => !item.hidden && item.getClientRects().length);
             if (!items.length) return; event.preventDefault();
             const i = items.indexOf(document.activeElement), next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (i + (event.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length;
             items[next].focus();
         });
-        window.addEventListener('resize', () => { if (this.agentReasoningDropdownOpen) this.positionAgentReasoningMenu(); });
-        this.agentReasoningToggle?.addEventListener('click', () => this.toggleAgentReasoningMenu());
-        this.agentReasoningToggle?.addEventListener('keydown', event => {
-            if (['ArrowDown', 'ArrowUp'].includes(event.key)) {
-                event.preventDefault();
-                this.toggleAgentReasoningMenu(true, event.key === 'ArrowUp');
-            }
-        });
-        this.agentReasoningDropdown?.addEventListener('click', event => {
-            const option = event.target.closest('[data-reasoning-value]');
-            if (option) this.setAgentReasoning(option.dataset.reasoningValue);
-        });
-        this.agentReasoningDropdown?.addEventListener('keydown', event => {
-            const items = [...this.agentReasoningDropdown.querySelectorAll('[data-reasoning-value]')];
-            const index = items.indexOf(document.activeElement);
-            let next;
-            if (event.key === 'ArrowDown') next = (index + 1) % items.length;
-            if (event.key === 'ArrowUp') next = (index - 1 + items.length) % items.length;
-            if (event.key === 'Home') next = 0;
-            if (event.key === 'End') next = items.length - 1;
-            if (next !== undefined) { event.preventDefault(); items[next]?.focus(); }
-            if (event.key === 'Escape') {
-                event.preventDefault(); event.stopPropagation();
-                this.closeAgentInlineDropdowns(); this.agentReasoningToggle.focus();
-            }
-            if (event.key === 'Tab') this.closeAgentInlineDropdowns();
-        });
-
+        window.addEventListener('resize', () => { if (this.agentModelDropdownOpen) this.positionModelMenu(); });
         this.agentPermissionToggle?.addEventListener('click', (e) => {
             e.stopPropagation();
             this.closeAgentInlineDropdowns({ except: 'permission' });
@@ -2927,42 +3015,63 @@ class DemoShell {
             }, 250);
         });
 
-        // 搜索图标：点击展开/收起输入框
-        this.agentSessionSearchToggle?.addEventListener('click', () => {
-            this.agentSessionSearchOpen = !this.agentSessionSearchOpen;
-            this.agentSessionSidebarHeader?.classList.toggle('is-searching', this.agentSessionSearchOpen);
-            this.agentSessionSearchToggle?.setAttribute('aria-expanded', String(this.agentSessionSearchOpen));
-            if (this.agentSessionSearchOpen) {
-                requestAnimationFrame(() => this.agentSessionSearchInput?.focus());
-            }
+        const sessionOptions = document.getElementById('agentSessionOptions');
+        const sessionMore = document.getElementById('agentSessionMore');
+        const searchClear = document.getElementById('agentSessionSearchClear');
+        this.agentSessionSearchInput?.addEventListener('input', () => {
+            searchClear.hidden = !this.agentSessionSearchInput.value;
         });
-
-        // Esc 清空并收起
-        this.agentSessionSearchInput?.addEventListener('keydown', (event) => {
+        const clearSessionSearch = () => {
+            this.agentSessionSearchInput.value = '';
+            this.agentSessionSearchInput.dispatchEvent(new Event('input'));
+            this.agentSessionSearchInput.focus();
+        };
+        searchClear?.addEventListener('click', clearSessionSearch);
+        this.agentSessionSearchInput?.addEventListener('keydown', event => {
             if (event.key === 'Escape') {
                 event.preventDefault();
-                const hadQuery = Boolean(this.agentSessionSearch);
-                this.agentSessionSearchInput.value = '';
-                this.agentSessionSearch = '';
-                this.agentSessionSearchOpen = false;
-                this.agentSessionSidebarHeader?.classList.remove('is-searching');
-                this.agentSessionSearchToggle?.setAttribute('aria-expanded', 'false');
-                if (hadQuery) {
-                    this.loadAgentSessions({ prewarm: false, reset: true })
-                        .then(() => this.renderAgentSessionList())
-                        .catch(() => {});
-                }
+                clearSessionSearch();
             }
         });
-
-        // 输入框为空失焦时自动收起
-        this.agentSessionSearchInput?.addEventListener('blur', () => {
-            if (!this.agentSessionSearchInput.value.trim()) {
-                this.agentSessionSearchOpen = false;
-                this.agentSessionSidebarHeader?.classList.remove('is-searching');
-                this.agentSessionSearchToggle?.setAttribute('aria-expanded', 'false');
+        sessionOptions?.addEventListener('beforetoggle', event => {
+            if (event.newState !== 'open') return;
+            const rect = sessionMore.getBoundingClientRect();
+            sessionOptions.style.left = `${Math.max(8, Math.min(rect.left, innerWidth - 236))}px`;
+            sessionOptions.style.top = `${Math.max(8, Math.min(rect.bottom + 6, innerHeight - 240))}px`;
+            sessionOptions.classList.toggle('opens-inward', rect.right + 460 > innerWidth);
+        });
+        let sessionSubmenuTimer;
+        sessionOptions?.querySelectorAll('details').forEach(detail => {
+            detail.addEventListener('pointerenter', event => {
+                if (event.pointerType === 'touch' || !matchMedia('(hover: hover) and (pointer: fine)').matches) return;
+                clearTimeout(sessionSubmenuTimer);
+                sessionOptions.querySelectorAll('details').forEach(item => { item.open = item === detail; });
+            });
+            detail.addEventListener('pointerleave', event => {
+                if (event.pointerType === 'touch') return;
+                sessionSubmenuTimer = setTimeout(() => { detail.open = false; }, 160);
+            });
+        });
+        sessionOptions?.addEventListener('toggle', () => {
+            const open = sessionOptions.matches(':popover-open');
+            sessionMore.setAttribute('aria-expanded', String(open));
+            if (!open) {
+                clearTimeout(sessionSubmenuTimer);
+                sessionOptions.querySelectorAll('details').forEach(detail => { detail.open = false; });
             }
         });
+        sessionOptions?.addEventListener('click', event => {
+            const button = event.target.closest('[data-agent-session-group-mode], [data-agent-session-sort]');
+            if (!button) return;
+            if (button.dataset.agentSessionSort) {
+                this.agentSessionSort = button.dataset.agentSessionSort;
+                this.writeAgentStorage('session-sort', this.agentSessionSort);
+                this.renderAgentSessionList();
+            }
+            sessionOptions.hidePopover();
+            sessionMore.focus();
+        });
+        window.addEventListener('resize', () => sessionOptions?.hidePopover());
 
         this.agentWorkbenchClose?.addEventListener('click', () => {
             this.closeAgentWorkbench();
@@ -3149,6 +3258,17 @@ class DemoShell {
             this.removeAgentAttachment(removeButton.dataset.agentRemoveAttachment);
         });
 
+        this.agentCanvasContextBar?.addEventListener('click', (event) => {
+            const button = event.target.closest('[data-agent-remove-canvas-context]');
+            if (!button || this.agentRunState?.active) return;
+            const selected = this.getAgentCanvasContextSelection().filter(node => node.id !== button.dataset.agentRemoveCanvasContext);
+            const context = { ...(this.agentSessionContext || this.getAgentContext()), canvasSelection: selected };
+            this.setAgentCanvasContextSelection(context, selected);
+            this.agentSessionContext = context;
+            this.renderAgentCanvasContext();
+            if (this.agentSessionId) this.agentApi.setContext(this.agentSessionId, context).catch(error => this.showToast(error.message || '上下文保存失败，请重试。', true));
+        });
+
         this.agentPrdContextBar?.addEventListener('click', (event) => {
             const clearButton = event.target.closest('[data-agent-clear-prd-context]');
             if (!clearButton) return;
@@ -3167,10 +3287,6 @@ class DemoShell {
             field?.addEventListener('change', () => this.handleAgentConfigInput());
         });
 
-        this.agentModelInput?.addEventListener('change', () => {
-            this.handleAgentModelSelectionChange();
-        });
-
         this.agentSdkOptionsFormatBtn?.addEventListener('click', () => {
             this.formatAgentSdkOptions();
         });
@@ -3181,9 +3297,6 @@ class DemoShell {
         });
         this.agentSdkOptionsPresetBtn?.addEventListener('click', () => {
             this.applyAgentSdkPresetOptions();
-        });
-        this.agentFetchModelsBtn?.addEventListener('click', () => {
-            this.fetchAgentModels();
         });
         this.agentPresetDocsBtn?.addEventListener('click', () => {
             const selected = this.getSelectedProvider();
@@ -3337,6 +3450,47 @@ class DemoShell {
             this.clearActiveAgentSkill();
         });
 
+        document.querySelectorAll('[data-agent-session-group-mode]').forEach(button => {
+            button.addEventListener('click', () => {
+                this.agentSessionGroupMode = button.dataset.agentSessionGroupMode;
+                this.agentSessionGroupOpen = new Map();
+                this._agentSessionGroupActiveId = null;
+                this.writeAgentStorage('session-group-mode', this.agentSessionGroupMode);
+                this.closeAllAgentSessionMenus();
+                this.renderAgentSessionList();
+            });
+        });
+        this.agentSessionList?.addEventListener('toggle', event => {
+            const group = event.target;
+            if (!group.matches?.('details[data-session-page-group]') || !this.agentSessionList.contains(group)) return;
+            this.agentSessionGroupOpen ??= new Map();
+            this.agentSessionGroupOpen.set(group.dataset.sessionPageGroup, group.open);
+            if (!group.open) this.closeAllAgentSessionMenus();
+        }, true);
+        this.agentSessionList?.addEventListener('contextmenu', event => {
+            event.preventDefault();
+            const button = event.target.closest('.agent-session-item')?.querySelector('[data-agent-session-more]');
+            if (button) this.toggleAgentSessionMenu(button, { point: { x: event.clientX, y: event.clientY }, forceOpen: true });
+            else this.closeAllAgentSessionMenus();
+        });
+        this.agentSessionList?.addEventListener('keydown', event => {
+            if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+                const button = event.target.closest('.agent-session-item')?.querySelector('[data-agent-session-more]');
+                if (button) { event.preventDefault(); this.toggleAgentSessionMenu(button, { forceOpen: true }); }
+            }
+        });
+        this.agentSessionList?.addEventListener('scroll', () => {
+            if (this.agentSessionMenu && this.agentSessionList.scrollTop !== this.agentSessionMenu.scrollTop) this.closeAllAgentSessionMenus();
+        }, { passive: true });
+        window.addEventListener('resize', () => this.closeAllAgentSessionMenus());
+        this.mainIframe?.addEventListener('pointerdown', () => this.closeAllAgentSessionMenus());
+        document.addEventListener('keydown', event => {
+            if (event.key === 'Escape' && this.agentSessionMenu) {
+                event.preventDefault();
+                this.closeAllAgentSessionMenus({ restoreFocus: true });
+            }
+        });
+
         this.agentSessionList?.addEventListener('click', (event) => {
             const loadMoreButton = event.target.closest('[data-agent-session-load-more]');
             if (loadMoreButton) {
@@ -3346,6 +3500,7 @@ class DemoShell {
             const sessionButton = event.target.closest('[data-agent-session-id]');
             if (sessionButton) {
                 const nextSessionId = sessionButton.dataset.agentSessionId || '';
+                this.markAgentSessionStatusRead(nextSessionId);
                 this.switchAgentSession(nextSessionId).catch((error) => {
                     console.error('Failed to switch agent session:', error);
                     this.showToast('历史会话加载失败，请稍后重试。', true);
@@ -3379,7 +3534,7 @@ class DemoShell {
             }
             const narrowWidth = this.getCssVariable('--agent-panel-narrow-width', 600);
             if (this.agentSessionDrawerOpen && this.agentPanelWidth < narrowWidth) {
-                const clickedInsideSidebar = event.target.closest('.agent-session-sidebar');
+                const clickedInsideSidebar = event.target.closest('.agent-session-sidebar, .agent-session-item__dropdown');
                 const clickedToggleBtn = event.target.closest('#agentSessionDrawerToggle');
                 if (!clickedInsideSidebar && !clickedToggleBtn) {
                     this.agentSessionDrawerOpen = false;
@@ -3404,13 +3559,7 @@ class DemoShell {
             this.executeSlashCommandById(commandOption.dataset.agentCommandId || '');
         });
 
-        this.agentStatusContext?.addEventListener('change', (event) => {
-            if (this.agentRunState?.active || !event.target.matches('[data-new-page-mode]')) return;
-            this.setNewPageTargetDevice(event.target.value);
-            this.agentStatusContext.querySelector('[data-new-page-mode]')?.focus();
-        });
         this.agentStatusContext?.addEventListener('click', (event) => {
-            if (event.target.closest('[data-new-page-mode]')) return;
             if (this.agentRunState?.active) return;
             const styleToggle = event.target.closest('[data-new-page-style-toggle]');
             if (styleToggle) {
@@ -3440,7 +3589,6 @@ class DemoShell {
         });
         this.agentStatusContext?.addEventListener('keydown', (event) => {
             if (this.agentRunState?.active || !['Enter', ' '].includes(event.key)) return;
-            if (event.target.closest?.('[data-new-page-mode]')) return;
             if (event.target.closest?.('[data-new-page-style-toggle]')) {
                 event.preventDefault();
                 event.stopPropagation();
@@ -3713,7 +3861,8 @@ class DemoShell {
             this.showToast('没有可分享的页面', true);
             return;
         }
-        const shareTarget = { projectId, pageId, version, prdPath: target?.prdPath ?? prdPath };
+        const shareTarget = { projectId, pageId, version, prdPath: target?.prdPath ?? prdPath,
+            prdSelection: target?.prdSelection ?? (isCurrent ? 'explicit' : 'remembered') };
         if (shareType === 'static' && !await this.ensureShareSetup()) return;
         this.closeShareMenu();
         const shareName = page?.name || shareTarget.pageId;
@@ -3727,22 +3876,21 @@ class DemoShell {
             triggerButton.setAttribute('aria-busy', 'true');
         }
 
-        let draft = null;
-        let copiedBeforePublish = false;
+        let draft = target?.draft || null;
+        let copiedBeforePublish = target?.copiedBeforePublish || false;
         try {
             if (shareType === 'static') {
-                draft = prepareShareDraft({ domain: this.settings.staticDomain, projectId: shareTarget.projectId,
+                draft = draft || prepareShareDraft({ domain: this.settings.staticDomain, projectId: shareTarget.projectId,
                     pageId: shareTarget.pageId, version: shareTarget.version, access });
                 access = draft.access;
-                copiedBeforePublish = await this.copyTextToClipboard(draft.text);
-                if (!copiedBeforePublish) throw Error('无法复制分享信息，请允许剪贴板访问后重试。');
-                progress.update('分享信息已复制 · 发布完成后生效');
+                if (!copiedBeforePublish) copiedBeforePublish = await this.copyTextToClipboard(draft.text);
+                progress.update(10, '生成分享文件');
             }
             const normalizedShareType = ['public', 'static'].includes(shareType) ? shareType : 'local';
-            if (shareType !== 'static') progress.update('正在生成分享文件');
-            const response = await fetch('http://localhost:8080/api/share-page', {
+            if (shareType !== 'static') progress.update(10, '生成分享文件');
+            const response = await fetch('/api/share-page', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
                 body: JSON.stringify({
                     projectId: shareTarget.projectId,
                     pageId: shareTarget.pageId,
@@ -3750,34 +3898,35 @@ class DemoShell {
                     shareType: normalizedShareType,
                     public: normalizedShareType === 'public',
                     ...(access ? { access } : {}),
+                    ...(draft ? { mcpToken: draft.mcpToken } : {}),
                     pageName: page?.name || shareTarget.pageId,
-                    prdPath: shareTarget.prdPath
+                    prdPath: shareTarget.prdPath,
+                    prdSelection: shareTarget.prdSelection
                 }),
-                signal: AbortSignal.timeout(normalizedShareType === 'static' ? 330000 : 8000)
+                signal: AbortSignal.timeout(normalizedShareType === 'static' ? 1200000 : 300000)
             });
 
             if (!response.ok) {
                 throw new Error(await response.text() || '分享页生成失败');
             }
 
-            const result = await response.json();
-            if (normalizedShareType === 'static' && result.deployWarning) {
-                throw new Error(`分享文件已生成到本地，但 Vercel 部署失败：${result.deployWarning}`);
-            }
+            const result = await readShareResult(response, progress, normalizedShareType === 'static');
             const rawUrl = result.url || result.path || '';
             const shareUrl = /^https?:\/\//i.test(rawUrl)
                 ? rawUrl
                 : new URL(rawUrl, window.location.href).href;
-            const copied = draft ? copiedBeforePublish : await this.copyTextToClipboard(formatShareText({ url: shareUrl, expiresAt: result.access?.expiresAt, password: access?.password }));
-            progress.finish({ url: shareUrl, copied,
+            const copied = copiedBeforePublish || await this.copyTextToClipboard(draft?.text || formatShareText({ url: shareUrl, expiresAt: result.access?.expiresAt, password: access?.password }));
+            progress.finish({ url: passwordShareUrl(shareUrl, access?.password), copied,
                 text: draft?.text || formatShareText({ url: shareUrl, expiresAt: result.access?.expiresAt, password: access?.password }),
                 copy: text => this.copyTextToClipboard(text)
             });
         } catch (error) {
             console.error('Share page generation failed:', error);
-            const message = error instanceof Error ? error.message : String(error);
+            const message = error.name === 'TimeoutError' ? '等待分享结果超时，请检查链接后重试。'
+                : error.message === 'Failed to fetch' ? '本地服务连接中断，请确认 Prota 正在运行后重试。'
+                : error.message || String(error);
             progress.finish({ error: message,
-                retry: () => this.createSharePage(shareType, null, { ...shareTarget, access })
+                retry: () => this.createSharePage(shareType, null, { ...shareTarget, access, draft, copiedBeforePublish })
             });
         } finally {
             if (triggerButton) {
@@ -3851,55 +4000,55 @@ class DemoShell {
         if (shareType === 'static' && !access) return;
         const progress = showShareProgress(shareName, shareType === 'static');
         const normalizedShareType = ['public', 'static'].includes(shareType) ? shareType : 'local';
-        let draft = null;
-        let copiedBeforePublish = false;
+        let draft = target?.draft || null;
+        let copiedBeforePublish = target?.copiedBeforePublish || false;
         try {
             if (shareType === 'static') {
-                draft = prepareShareDraft({ domain: this.settings.staticDomain, projectId: shareTarget.projectId,
+                draft = draft || prepareShareDraft({ domain: this.settings.staticDomain, projectId: shareTarget.projectId,
                     pageId: shareTarget.pageId, version: shareTarget.version, folderId, access });
                 access = draft.access;
-                copiedBeforePublish = await this.copyTextToClipboard(draft.text);
-                if (!copiedBeforePublish) throw Error('无法复制分享信息，请允许剪贴板访问后重试。');
-                progress.update('分享信息已复制 · 发布完成后生效');
+                if (!copiedBeforePublish) copiedBeforePublish = await this.copyTextToClipboard(draft.text);
+                progress.update(10, '生成分享文件');
             }
-            if (shareType !== 'static') progress.update('正在生成分享文件');
-            const response = await fetch('http://localhost:8080/api/share-folder', {
+            if (shareType !== 'static') progress.update(10, '生成分享文件');
+            const response = await fetch('/api/share-folder', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
                 body: JSON.stringify({
                     projectId: shareTarget.projectId,
                     folderId,
                     folderName: folder.name,
                     ...(access ? { access } : {}),
+                    ...(draft ? { mcpToken: draft.mcpToken } : {}),
                     shareType: normalizedShareType,
                     public: normalizedShareType === 'public',
                     prdPath: shareTarget.prdPath,
                     versionOverrides: overrides.versions,
-                    prdOverrides: overrides.prdPaths
+                    prdOverrides: overrides.prdPaths,
+                    prdExplicitPages: shareTarget.prdPath && overrides.prdPaths[shareTarget.pageId] === shareTarget.prdPath ? [shareTarget.pageId] : []
                 }),
-                signal: AbortSignal.timeout(normalizedShareType === 'static' ? 330000 : 30000)
+                signal: AbortSignal.timeout(normalizedShareType === 'static' ? 1200000 : 300000)
             });
             if (!response.ok) {
                 throw new Error(await response.text() || '文件夹分享生成失败');
             }
-            const result = await response.json();
-            if (normalizedShareType === 'static' && result.deployWarning) {
-                throw new Error(`分享文件已生成到本地，但 Vercel 部署失败：${result.deployWarning}`);
-            }
+            const result = await readShareResult(response, progress, normalizedShareType === 'static');
             const rawUrl = result.url || result.path || '';
             const shareUrl = /^https?:\/\//i.test(rawUrl)
                 ? rawUrl
                 : new URL(rawUrl, window.location.href).href;
-            const copied = draft ? copiedBeforePublish : await this.copyTextToClipboard(formatShareText({ url: shareUrl, expiresAt: result.access?.expiresAt, password: access?.password }));
-            progress.finish({ url: shareUrl, copied,
+            const copied = copiedBeforePublish || await this.copyTextToClipboard(draft?.text || formatShareText({ url: shareUrl, expiresAt: result.access?.expiresAt, password: access?.password }));
+            progress.finish({ url: passwordShareUrl(shareUrl, access?.password), copied,
                 text: draft?.text || formatShareText({ url: shareUrl, expiresAt: result.access?.expiresAt, password: access?.password }),
                 copy: text => this.copyTextToClipboard(text)
             });
         } catch (error) {
             console.error('Share folder generation failed:', error);
-            const message = error instanceof Error ? error.message : String(error);
+            const message = error.name === 'TimeoutError' ? '等待分享结果超时，请检查链接后重试。'
+                : error.message === 'Failed to fetch' ? '本地服务连接中断，请确认 Prota 正在运行后重试。'
+                : error.message || String(error);
             progress.finish({ error: message,
-                retry: () => this.createShareFolder(folderId, shareType, { ...shareTarget, access, overrides })
+                retry: () => this.createShareFolder(folderId, shareType, { ...shareTarget, access, overrides, draft, copiedBeforePublish })
             });
         }
     }
@@ -4006,7 +4155,7 @@ class DemoShell {
         const pageId = this.activePageId;
 
         try {
-            const response = await fetch('http://localhost:8080/api/iterate', {
+            const response = await fetch('/api/iterate', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId: this.activeProjectId, pageId, newVersion: nextVersion, sourceVersion }),
@@ -4055,7 +4204,7 @@ class DemoShell {
         if (!confirmed) return;
 
         try {
-            const response = await fetch('http://localhost:8080/api/delete', {
+            const response = await fetch('/api/delete', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId: this.activeProjectId, pageId, version })
@@ -4125,6 +4274,7 @@ class DemoShell {
         if (view === 'projects') {
             this.renderProjectsHome();
         } else if (view === 'templates') {
+            this.templatesData = null;
             this.renderTemplatesHome();
         } else if (view === 'skills') {
             this.renderSkillsHome();
@@ -4150,6 +4300,42 @@ class DemoShell {
         } catch {
             // ignore
         }
+    }
+
+    async createProductTemplate(trigger) {
+        if (this._creatingTemplate) return;
+        this._creatingTemplate = true;
+        try {
+            const draft = await requestTemplateCreation(trigger, this._templateCreationDraft);
+            if (!draft) return;
+            this._templateCreationDraft = draft;
+            const availableSkills = await this.fetchAgentSkills({ includeDisabled: true });
+            const skill = availableSkills.find(item => item.id === 'create-product-template');
+            if (skill) this.agentAvailableSkills = this.agentAvailableSkills.filter(item => item.id !== skill.id).concat(skill);
+            if (!skill || skill.enabled === false) throw new Error('请先在 Skill 中启用“创建产品模板”，并确认 Agent 服务已连接。');
+            if (!await this.ensureAgentImageUploadNotice()) return;
+            const attachments = await Promise.all(draft.files.map(async file => ({
+                id: this.createAgentAttachmentId(), name: file.name, mimeType: file.type,
+                size: file.size, dataUrl: await this.readAgentAttachmentFile(file)
+            })));
+            await this.createAgentSession({ switchTo: true, title: `模板：${draft.name}`, sessionScope: 'global', awaitRefresh: true });
+            this.agentActiveSkill = skill;
+            this.openAgentWorkbench();
+            const message = `请使用 create-product-template Skill，根据上传的产品截图创建可复用模板。\n模板名称：${draft.name}\n适用端：${draft.targetDevice}\n补充要求：${draft.notes || '无'}\n必须交付设计规范、Token、与自带模板一致的独立可交互 Demo 和真实预览截图；Demo 在新页面打开，不能用规范文档、组件色板或弹窗代替，验证后登记到当前工作区模板库。`;
+            this.agentInput.value = message;
+            this.agentAttachments = attachments;
+            this._templateCreationDraft = null;
+            this.renderAgentWorkbench();
+            const creationSession = this.agentSessionId;
+            await this.startAgentRun('skill', { skillId: skill.id, message, attachments, globalContext: true });
+            if (this.agentSessionId === creationSession && this.agentRunState.status === 'succeeded' && this.agentInput.value === message) {
+                this.agentInput.value = '';
+                this.clearAgentAttachments();
+            }
+            this.templatesData = null;
+            await this.renderTemplatesHome();
+        } catch (error) { this.showToast(error.message || '创建模板失败', true); }
+        finally { this._creatingTemplate = false; }
     }
 
     async loadTemplatesData() {
@@ -4412,7 +4598,7 @@ class DemoShell {
         const trimmed = (newName || '').trim();
         if (!trimmed || trimmed === project.name) return;
         try {
-            const response = await fetch('http://localhost:8080/api/rename-project', {
+            const response = await fetch('/api/rename-project', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId, newName: trimmed })
@@ -4430,7 +4616,7 @@ class DemoShell {
         if (!this.templateGridEl) return;
         await this.loadTemplatesData();
         const disabled = new Set(this.templatesData?.disabled || []);
-        const mobileTemplates = (this.templatesData?.templates || []).map((template) => ({
+        const mobileTemplates = (this.templatesData?.templates || []).filter(t => t.targetDevice !== 'web').map((template) => ({
             ...template,
             targetDevice: 'mobile',
             enabled: template.enabled !== false && !disabled.has(template.id)
@@ -4441,7 +4627,7 @@ class DemoShell {
             category: framework.technology || 'Web',
             tags: [framework.technology || 'Web', '框架 Skill'],
             enabled: !disabled.has(framework.id)
-        }));
+        })).concat((this.templatesData?.templates || []).filter(t => t.targetDevice === 'web'));
         if (this.mobileTemplateCountEl) this.mobileTemplateCountEl.textContent = String(mobileTemplates.length);
         if (this.webTemplateCountEl) this.webTemplateCountEl.textContent = String(webTemplates.length);
         const all = this.templateDeviceFilter === 'web' ? webTemplates : mobileTemplates;
@@ -4474,8 +4660,8 @@ class DemoShell {
         filtered.forEach(tpl => {
             const isEnabled = tpl.enabled !== false;
             const isWeb = tpl.targetDevice === 'web';
-            const screenshot = isWeb ? this.getFrameworkScreenshot(tpl) : this.getMobileTemplateScreenshot(tpl);
-            const previewPage = isWeb ? this.getFrameworkPreviewPage(tpl) : this.getMobileTemplatePreviewPage(tpl);
+            const screenshot = tpl.screenshot ? `/${tpl.screenshot}` : isWeb ? this.getFrameworkScreenshot(tpl) : this.getMobileTemplateScreenshot(tpl);
+            const previewPage = tpl.demoPath ? `/${tpl.demoPath}` : isWeb ? this.getFrameworkPreviewPage(tpl) : this.getMobileTemplatePreviewPage(tpl);
             const card = document.createElement('article');
             card.className = `home-card template-card template-card--${isWeb ? 'web' : 'mobile'}${isEnabled ? '' : ' is-disabled'}`;
             card.dataset.templateId = tpl.id;
@@ -4487,7 +4673,7 @@ class DemoShell {
                         ${previewPage ? `<a href="${this.escapeHtml(previewPage)}" target="_blank" rel="noopener" data-template-preview-open="true">打开完整预览</a>` : ''}
                     </div>
                 </div>
-                ${isWeb ? '' : `<button type="button" class="template-card__delete" data-template-delete="${this.escapeHtml(tpl.id)}" title="删除模板" aria-label="删除模板">
+                ${isWeb && !tpl.custom ? '' : `<button type="button" class="template-card__delete" data-template-delete="${this.escapeHtml(tpl.id)}" title="删除模板" aria-label="删除模板">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>
                 </button>`}
                 <div class="template-card__body">
@@ -4534,7 +4720,7 @@ class DemoShell {
                     } else {
                         this.showToast('请先启用该模板再使用', true);
                     }
-                } else if (!isWeb) {
+                } else if (!isWeb || tpl.custom) {
                     this.openTemplateDetail(tpl.id);
                 }
             });
@@ -4912,6 +5098,10 @@ class DemoShell {
         await this.loadTemplatesData();
         const tpl = (this.templatesData?.templates || []).find(t => t.id === templateId);
         if (!tpl) return;
+        if (tpl.custom && tpl.demoPath) {
+            window.open(`/${tpl.demoPath}`, '_blank', 'noopener');
+            return;
+        }
         const p = tpl.preview || {};
         const swatchBg = p.background || '#ffffff';
         const accent = p.accent || '#6366f1';
@@ -5030,7 +5220,8 @@ class DemoShell {
     }
 
     getNewPageStyleOptions() {
-        const templates = (this.templatesData?.templates || []).filter((template) => template.enabled !== false);
+        const disabled = new Set(this.templatesData?.disabled || []);
+        const templates = (this.templatesData?.templates || []).filter((template) => template.enabled !== false && !disabled.has(template.id));
         return [
             {
                 id: 'default',
@@ -5067,17 +5258,18 @@ class DemoShell {
     }
 
     getNewPagePickerOptions() {
-        if (['auto', 'canvas', 'infinite-canvas'].includes(this.normalizeNewPageMode(this.newPageTargetDevice))) return [];
-        return this.normalizeNewPageMode(this.newPageTargetDevice) === 'web'
-            ? this.getNewPageFrameworkOptions()
-            : this.getNewPageStyleOptions();
+        return [
+            { id: 'auto', kind: 'auto', name: '智能选择', description: '不限制视觉风格，由 Agent 根据需求决定' },
+            ...this.getNewPageStyleOptions().filter(option => option.id !== 'default').map(option => ({ ...option, kind: 'style' })),
+            ...this.getNewPageFrameworkOptions().map(option => ({ ...option, kind: 'framework' }))
+        ];
     }
 
     getNewPageSelectedPickerOption() {
-        if (['auto', 'canvas', 'infinite-canvas'].includes(this.normalizeNewPageMode(this.newPageTargetDevice))) return null;
-        return this.normalizeNewPageMode(this.newPageTargetDevice) === 'web'
-            ? this.getNewPageSelectedFramework()
-            : this.getNewPageSelectedStyle();
+        const kind = this.newPageTemplateKind;
+        const id = kind === 'framework' ? this.newPageFrameworkId : kind === 'style' ? this.newPageStyleId : 'auto';
+        return this.getNewPagePickerOptions().find(option => option.kind === kind && option.id === id)
+            || this.getNewPagePickerOptions()[0];
     }
 
     isNewPageStylePickerActive() {
@@ -5123,19 +5315,27 @@ class DemoShell {
     }
 
     getMobileTemplateScreenshot(tpl) {
+        if (tpl?.screenshot) return `/${tpl.screenshot}`;
         if (!this.hasMobileTemplatePreview(tpl)) return '';
         return `${MOBILE_TEMPLATE_PREVIEW_BASE}/${tpl.id}.png?v=${MOBILE_TEMPLATE_SCREENSHOT_VERSION}`;
     }
 
     getMobileTemplatePreviewPage(tpl) {
+        if (tpl?.demoPath) return `/${tpl.demoPath}`;
         if (!this.hasMobileTemplatePreview(tpl)) return '';
         return `${MOBILE_TEMPLATE_PREVIEW_BASE}/${tpl.id}/index.html`;
     }
 
     renderNewPageStyleMenuItems() {
-        const isFrameworkPicker = this.normalizeNewPageMode(this.newPageTargetDevice) === 'web';
         const selected = this.getNewPageSelectedPickerOption();
-        return this.getNewPagePickerOptions().map((option) => {
+        const renderOption = (option) => {
+            const isFrameworkPicker = option.kind === 'framework';
+            const isActive = option.id === selected?.id && option.kind === selected?.kind;
+            if (option.kind === 'auto') {
+                return `<button type="button" class="new-page-style-menu__item is-auto${isActive ? ' is-active' : ''}" data-new-page-template-kind="auto" data-new-page-style-option="auto" role="option" aria-selected="${isActive}">
+                    <span class="new-page-style-menu__meta"><strong>智能选择</strong><small>由 Agent 根据需求决定各画板的视觉风格</small></span>
+                </button>`;
+            }
             if (isFrameworkPicker) {
                 const screenshot = this.getFrameworkScreenshot(option);
                 const previewPage = this.getFrameworkPreviewPage(option);
@@ -5146,7 +5346,7 @@ class DemoShell {
                         </span>`
                     : this.renderStyleMiniPreview(option, { className: 'new-page-style-menu__preview' });
                 return `
-                    <button type="button" class="new-page-style-menu__item is-framework${option.id === selected?.id ? ' is-active' : ''}" data-new-page-style-option="${this.escapeHtml(option.id)}" role="option" aria-selected="${option.id === selected?.id ? 'true' : 'false'}">
+                    <button type="button" class="new-page-style-menu__item is-framework${isActive ? ' is-active' : ''}" data-new-page-template-kind="framework" data-new-page-style-option="${this.escapeHtml(option.id)}" role="option" aria-selected="${isActive}">
                         ${shotBlock}
                         <span class="new-page-style-menu__meta">
                             <strong>${this.escapeHtml(option.name || option.id)}</strong>
@@ -5159,7 +5359,7 @@ class DemoShell {
             const previewPage = this.getMobileTemplatePreviewPage(option);
             if (screenshot) {
                 return `
-                    <button type="button" class="new-page-style-menu__item is-mobile-shot${option.id === selected?.id ? ' is-active' : ''}" data-new-page-style-option="${this.escapeHtml(option.id)}" role="option" aria-selected="${option.id === selected?.id ? 'true' : 'false'}">
+                    <button type="button" class="new-page-style-menu__item is-mobile-shot${isActive ? ' is-active' : ''}" data-new-page-template-kind="style" data-new-page-style-option="${this.escapeHtml(option.id)}" role="option" aria-selected="${isActive}">
                         <span class="new-page-framework-shot is-portrait">
                             <img class="new-page-framework-shot__img" src="${this.escapeHtml(screenshot)}" alt="${this.escapeHtml(option.name || option.id)} 预览" loading="lazy" data-new-page-framework-screenshot="${this.escapeHtml(screenshot)}" data-new-page-shot-orientation="portrait" />
                             ${previewPage ? `<span class="new-page-framework-shot__view" role="link" tabindex="0" data-new-page-framework-view="${this.escapeHtml(previewPage)}" title="新窗口打开完整预览" aria-label="新窗口打开 ${this.escapeHtml(option.name || option.id)} 完整预览"><svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="M14 5h5v5M19 5l-7 7M19 14v3a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h3"/></svg></span>` : ''}
@@ -5172,20 +5372,28 @@ class DemoShell {
                 `;
             }
             return `
-                <button type="button" class="new-page-style-menu__item${option.id === selected?.id ? ' is-active' : ''}" data-new-page-style-option="${this.escapeHtml(option.id)}" role="option" aria-selected="${option.id === selected?.id ? 'true' : 'false'}">
+                <button type="button" class="new-page-style-menu__item${isActive ? ' is-active' : ''}" data-new-page-template-kind="style" data-new-page-style-option="${this.escapeHtml(option.id)}" role="option" aria-selected="${isActive}">
                     ${this.renderStyleMiniPreview(option, { className: 'new-page-style-menu__preview' })}
                     <span class="new-page-style-menu__meta">
                         <strong>${this.escapeHtml(option.name || option.id)}</strong>
                     </span>
                 </button>
             `;
-        }).join('');
+        };
+        const options = this.getNewPagePickerOptions();
+        return [
+            '<div class="new-page-style-menu__heading">智能创作</div>',
+            ...options.filter(option => option.kind === 'auto').map(renderOption),
+            '<div class="new-page-style-menu__heading">视觉风格</div>',
+            ...options.filter(option => option.kind === 'style').map(renderOption),
+            '<div class="new-page-style-menu__heading">Web 框架</div>',
+            ...options.filter(option => option.kind === 'framework').map(renderOption)
+        ].join('');
     }
 
     getNewPageStyleMenuPosition() {
         const triggerRect = this.agentStatusContext?.querySelector('[data-new-page-style-toggle]')?.getBoundingClientRect();
-        const isFrameworkPicker = this.normalizeNewPageMode(this.newPageTargetDevice) === 'web';
-        const menuWidth = Math.min(isFrameworkPicker ? 440 : 360, window.innerWidth - 24);
+        const menuWidth = Math.min(440, window.innerWidth - 24);
         const menuMaxHeight = Math.min(430, window.innerHeight - 120);
         if (!triggerRect) {
             return { left: 12, top: 96 };
@@ -5218,7 +5426,9 @@ class DemoShell {
                 if (!styleOption) return;
                 event.preventDefault();
                 event.stopPropagation();
-                if (this.normalizeNewPageMode(this.newPageTargetDevice) === 'web') {
+                if (styleOption.dataset.newPageTemplateKind === 'auto') {
+                    this.setNewPageTemplateAuto();
+                } else if (styleOption.dataset.newPageTemplateKind === 'framework') {
                     this.setNewPageFramework(styleOption.dataset.newPageStyleOption || 'ant-design-skill');
                 } else {
                     this.setNewPageStyle(styleOption.dataset.newPageStyleOption || 'default');
@@ -5253,10 +5463,7 @@ class DemoShell {
             }, { passive: true });
             document.body.appendChild(this.newPageStyleMenuEl);
         }
-        this.newPageStyleMenuEl.classList.toggle(
-            'is-framework-picker',
-            this.normalizeNewPageMode(this.newPageTargetDevice) === 'web'
-        );
+        this.newPageStyleMenuEl.classList.add('is-unified-picker');
         const position = this.getNewPageStyleMenuPosition();
         this.newPageStyleMenuEl.style.left = `${position.left}px`;
         this.newPageStyleMenuEl.style.top = `${position.top}px`;
@@ -5344,27 +5551,9 @@ class DemoShell {
     composeNewPageStarter({ templateId = this.newPageStyleId, frameworkId = this.newPageFrameworkId, projectId = this.activeProjectId, targetDevice = this.newPageTargetDevice } = {}) {
         const project = this.getProjectRecord(projectId);
         const projectLabel = project ? `${project.name || project.id}（${project.id}）` : (projectId || '当前项目');
-        const normalizedTargetDevice = this.normalizeNewPageMode(targetDevice);
-        const deviceLabel = this.getPageDeviceLabel(normalizedTargetDevice);
-        if (normalizedTargetDevice === 'auto') {
-            return `请在项目「${projectLabel}」中新建页面，根据需求判断最适合的呈现方式。`;
-        }
-        if (normalizedTargetDevice === 'infinite-canvas') {
-            return `请在项目「${projectLabel}」中新建页面级无限画布，内部支持多个画板、文本和素材自由摆放。`;
-        }
-        if (normalizedTargetDevice === 'canvas') {
-            return `请在项目「${projectLabel}」中新建自由画布，按内容组织展示与交互。`;
-        }
-        if (normalizedTargetDevice === 'web') {
-            const framework = this.getNewPageFrameworkOptions().find((item) => item.id === frameworkId)
-                || this.getNewPageFrameworkOptions()[0];
-            return `请在项目「${projectLabel}」中新建${deviceLabel}页面，并使用「${framework.name}」前端框架 Skill。`;
-        }
-        const style = this.getNewPageStyleOptions().find((item) => item.id === templateId) || this.getNewPageStyleOptions()[0];
-        if (!style || style.id === 'default') {
-            return `请在项目「${projectLabel}」中新建${deviceLabel}页面。`;
-        }
-        return `请在项目「${projectLabel}」中新建${deviceLabel}页面，并使用「${style.name}」风格。设计规范文件：${style.filePath}`;
+        const selected = this.getNewPageSelectedPickerOption();
+        const templateHint = selected.kind === 'auto' ? '' : `，参考「${selected.name}」模板`;
+        return `请在项目「${projectLabel}」中新建无限画布${templateHint}，由 Agent 根据需求决定内部画板的手机、Web 或自定义呈现方式。`;
     }
 
     syncNewPagePrompt({ force = false } = {}) {
@@ -5388,7 +5577,7 @@ class DemoShell {
         this._quickCanvasCreating = true;
         if (button) button.disabled = true;
         try {
-            const response = await fetch('http://localhost:8080/api/create-page', {
+            const response = await fetch('/api/create-page', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId, template: 'infinite-canvas' })
@@ -5415,52 +5604,39 @@ class DemoShell {
         const project = this.getProjectRecord(this.activeProjectId);
         const projectId = project?.id || this.activeProjectId || '';
         const projectName = project?.name || projectId;
-        const mode = this.normalizeNewPageMode(this.newPageTargetDevice);
+        const selected = this.getNewPageSelectedPickerOption();
         const lines = [
             '### 执行上下文',
             `当前活动项目 ID：\`${projectId}\`。`,
             `当前活动项目名称：「${projectName}」。`,
             `新页面必须创建在当前工作区的 \`src/pages/${projectId}/{page_id}/v1/\`；不要从 data/projects.json 的 activeProjectId 重新推断项目。`,
             '',
-            '### 页面呈现方式',
-            `创建模式：\`${mode}\`（${this.getPageDeviceLabel(mode)}）。`,
-            '先确定呈现方式，再读取对应模板与 Skill；用户本次明确的文字要求优先于选择器，默认值不是用户明确要求。',
-            '创建后在工作区 data/projects.json 中保存实际 targetDevice：mobile、web 或 canvas，并同步工作区 portal/shell.js 元数据快照；不要保存 auto。',
-            '用一句话说明采用的呈现方式及原因后直接实现，无需额外确认；后续迭代沿用已保存的方式，除非用户明确要求改变。'
+            '### 统一无限画布',
+            '新建入口一律创建页面级无限画布，保存 targetDevice: "canvas"、pageMode: "infinite-canvas"；不要因为生成手机/Web 画板而把顶层页面改成 mobile/web。',
+            '只复制产品模板 src/templates/infinite-canvas-document/ 文档入口到当前页面版本目录；优先运行 `node <安装目录>/tools/prota-page.mjs init-canvas --project ' + projectId + ' --page {page_id} --name "<页面名>"` 一步完成脚手架和双配置同步，避免手改大型配置文件。协议速查见 src/templates/infinite-canvas/AGENT-SPEC.md（编辑器由产品共享 Runtime 提供，不复制或修改编辑器 JS/CSS；画板放在本版本 boards/{board_id}/，素材放 assets/，布局放在 canvas-data.js）。',
+            '在工作区 data/projects.json 中注册一个顶层页面，并同步工作区 portal/shell.js 的元数据快照（使用 prota-page.mjs 会自动同步）；内部画板不得注册成顶层页面。',
+            '根据用户真正的设计对象，独立判断每个画板是手机 H5（适合手机尺寸）、桌面 Web（适合桌面尺寸）还是自定义尺寸/自由内容；可以在同一画布混合多种形式。不要再选择或复制旧的 mobile-frame、web-frame、canvas-frame 作为顶层页面。',
+            '根据需求自主决定画板数量和空间关系：单界面需求生成一个画板；明确多个界面按需逐个生成；完整业务流程自主拆分必要界面；不因无限画布而强制多画板。',
+            '生成方式、HTML/CSS/JS、视觉语言与交互完全由 Agent 自主决定，不增加妨碍质量的技术限制。各业务画板都要有 boards/{board_id}/index.html、styles.css、app.js，实现 window.ProtaBoardState（version: 1, capture, restore）并自动在 canvas-data.js 关联 src；不交付空白占位或要求用户逐个重试。',
+            '模板只作用于业务画板，不修改无限画布编辑器外壳；未涉及的内容、稳定节点 ID 与已有版本不能被覆盖。新旧页面并存，历史页面沿用其已有呈现方式。',
+            '业务画板必须采用本版本内的相对资源，且在 iframe 中与编辑器样式隔离；完整页面目录需要能在 ZIP / Vercel 静态分享中独立运行，不能依赖模板目录、其它版本或本地 Prota 服务。'
         ];
-        if (mode === 'infinite-canvas') {
-            lines.push('这是页面层级的无限画布，不是项目视图。保存 targetDevice: "canvas" 和 pageMode: "infinite-canvas"。',
-                '完整复制产品模板 src/templates/infinite-canvas/ 到当前页面版本目录，先阅读其中 README.md。保留编辑器功能；画板业务代码放在本版本 boards/{board_id}/，素材放 assets/。',
-                '使用 canvas-data.js 定义画板、文本、便签、形状、图片的位置与尺寸；子画板不注册为项目页面。整张画布作为一个页面迭代和分享。',
-                '根据用户意图判断首次创建的界面数量：单界面需求对应一个画板；明确列出多个界面时，每个界面对应一个画板；完整业务流程由你结合需求自主判断必要的界面及数量。例如“设计登录页面”创建一个画板，“设计登录、注册、忘记密码三个界面”创建三个画板，“设计完整的电商购物流程”由你合理拆分。',
-                '在本次任务中完成所有所需界面的实际内容与必要交互，每个业务画板创建自己的 boards/{board_id}/index.html、styles.css、app.js，并自动关联节点 src。不能只创建空白画板、只完成其中一个界面或要求用户逐个重复操作。各界面保持一致的视觉语言和与单界面任务同等的视觉质量、交互完整性，不为凑齐数量而简化为占位内容；生成方式由你自主决定。');
-            return lines.join('\n');
-        }
-        if (mode === 'auto') {
-            lines.push(
-                '当前为智能判断，用户没有指定设备外框、移动端风格或 Web 框架，不得把默认值或历史选择作为强制约束。',
-                '根据核心任务判断：普通 App 页面和移动端流程优先 mobile，保留手机框；完整网页或后台采用 web；独立组件、场景模拟、配置与实时预览、尺寸或状态对比等需要自由组织空间时采用 canvas。不要仅凭单个关键词判断。',
-                '需求不明确时结合项目上下文，普通移动端需求默认 mobile。设计对象属于手机，并不要求整个展示界面放进手机框。',
-                'mobile 复制 src/templates/mobile-frame/ 并保留手机框；web 复制 src/templates/web-frame/；canvas 复制 src/templates/canvas-frame/。后两者不强制设备外框或 UI 框架。'
-            );
+        if (selected.kind === 'style') {
+            lines.push('### 选定的视觉模板',
+                `用户选择了「${selected.name}」视觉风格。先读取其设计规范文件：${selected.filePath}。`,
+                '按模板的视觉 Token、组件语言应用到适合的业务画板；不以模板原有手机分类限制画板尺寸，允许按需求同时创建 Web/自定义画板。',
+                this.formatTemplateFilesForPrompt(selected));
+        } else if (selected.kind === 'framework') {
+            lines.push('### 选定的 Web 框架参考',
+                `用户选择了「${selected.name}」（${selected.technology}）。完整读取 ${selected.skillPath} 及其中要求的参考规范；只将其设计语言和组件交互应用到适合的 Web 业务画板。`,
+                '保留不同框架可辨认的布局、组件与交互差异。框架不决定整个画布的类型；手机或自由尺寸画板按需求自主设计。',
+                '依照 .claude/skills/create-new-page/references/web-framework.md 的静态原生 HTML/CSS/JS 交付原则，将必要样式收敛到每个画板自己的文件，不引入运行时对框架包的外部依赖。');
         } else {
-            lines.push(`用户在选择器中指定「${this.getPageDeviceLabel(mode)}」；没有相反的明确文字要求时，保存 targetDevice: "${mode}"。`);
-            if (mode === 'mobile') {
-                lines.push('从 src/templates/mobile-frame/ 复制 index.html、styles.css、app.js、frame-fit.js，并保留手机外框结构。');
-                const style = this.getNewPageSelectedStyle();
-                if (style && style.id !== 'default') {
-                    lines.push('### 风格选择', `手机页面使用「${style.name}」风格：${style.filePath}`, this.formatTemplateFilesForPrompt(style));
-                }
-            } else if (mode === 'web') {
-                lines.push('从 src/templates/web-frame/ 复制中性 index.html、styles.css、app.js 运行骨架，不使用手机外框。');
-                const framework = this.getNewPageSelectedFramework();
-                lines.push('### 前端框架', `用户在前端框架选择器中选择了「${framework.name}」（${framework.technology}）。`,
-                    `若最终采用 web，必须完整读取并使用对应 Skill：${framework.skillPath}；不混用其他框架。`);
-            } else {
-                lines.push('从 src/templates/canvas-frame/ 复制中性 index.html、styles.css、app.js；不强制手机框、后台结构或 UI 框架。',
-                    '围绕核心内容安排空间。需要设备场景时可在局部预览中使用设备外观；只有需求涉及可配置项时才增加配置面板，避免扩张任务。');
-            }
+            lines.push('### 视觉与交互创作',
+                '用户未指定任何模板或框架：**严禁读取、浏览或套用任何设计系统、模板目录或历史页面风格**。',
+                '请充分发挥你的产品设计、审美构图与前端工程能力，围绕需求量身定制鲜明的视觉语言、细腻排版、丰富真实的中文演示数据与完整交互闭环（筛选/切换/弹窗/表单校验/状态联动/细节微动效），不要退化为千篇一律的极简占位骨架。');
         }
+        lines.push('完成后简短说明各画板采用的形式及原因，无需先询问用户。');
         return lines.filter(Boolean).join('\n');
     }
 
@@ -5484,6 +5660,7 @@ class DemoShell {
 
     setNewPageStyle(styleId = 'default', { syncPrompt = true } = {}) {
         this.newPageStyleId = styleId || 'default';
+        this.newPageTemplateKind = this.newPageStyleId === 'default' ? 'auto' : 'style';
         this.newPageStyleDropdownOpen = false;
         try {
             if (this.newPageStyleId === 'default') {
@@ -5496,21 +5673,44 @@ class DemoShell {
         this.renderAgentStatusContextControl();
     }
 
-    setNewPageFramework(frameworkId = 'ant-design-skill', { syncPrompt = true } = {}) {
+    setNewPageFramework(frameworkId = null, { syncPrompt = true } = {}) {
         const selected = this.getNewPageFrameworkOptions().find((item) => item.id === frameworkId)
-            || this.getNewPageFrameworkOptions()[0];
-        this.newPageFrameworkId = selected.id;
+            || null;
+        this.newPageFrameworkId = selected?.id || null;
+        this.newPageTemplateKind = selected ? 'framework' : 'auto';
         this.newPageStyleDropdownOpen = false;
         try {
-            window.localStorage.setItem(workspaceStorageKey('readify:pending-framework'), this.newPageFrameworkId);
+            if (this.newPageFrameworkId) window.localStorage.setItem(workspaceStorageKey('readify:pending-framework'), this.newPageFrameworkId);
+            else window.localStorage.removeItem(workspaceStorageKey('readify:pending-framework'));
         } catch {}
         if (syncPrompt) this.syncNewPagePrompt();
         this.renderAgentStatusContextControl();
     }
 
     setNewPageTargetDevice(targetDevice = 'infinite-canvas', { syncPrompt = true } = {}) {
-        this.newPageTargetDevice = this.normalizeNewPageMode(targetDevice);
+        // Legacy skill activation entry: the new page defaults to an unconstrained canvas.
+        this.newPageTargetDevice = 'infinite-canvas';
+        this.newPageTemplateKind = 'auto';
+        this.newPageStyleId = 'default';
+        this.newPageFrameworkId = null;
         this.closeNewPageStyleMenu({ renderControl: false });
+        try {
+            window.localStorage.removeItem(workspaceStorageKey('readify:pending-template'));
+            window.localStorage.removeItem(workspaceStorageKey('readify:pending-framework'));
+        } catch {}
+        if (syncPrompt) this.syncNewPagePrompt();
+        this.renderAgentStatusContextControl();
+    }
+
+    setNewPageTemplateAuto({ syncPrompt = true } = {}) {
+        this.newPageTemplateKind = 'auto';
+        this.newPageStyleId = 'default';
+        this.newPageFrameworkId = null;
+        this.closeNewPageStyleMenu({ renderControl: false });
+        try {
+            window.localStorage.removeItem(workspaceStorageKey('readify:pending-template'));
+            window.localStorage.removeItem(workspaceStorageKey('readify:pending-framework'));
+        } catch {}
         if (syncPrompt) this.syncNewPagePrompt();
         this.renderAgentStatusContextControl();
     }
@@ -5521,7 +5721,7 @@ class DemoShell {
             : (this.templatesData?.templates || []).find(t => t.id === templateOrId);
         if (!tpl) return null;
         const isWeb = tpl.targetDevice === 'web';
-        const screenshot = isWeb ? this.getFrameworkScreenshot(tpl) : this.getMobileTemplateScreenshot(tpl);
+        const screenshot = tpl.screenshot ? `/${tpl.screenshot}` : isWeb ? this.getFrameworkScreenshot(tpl) : this.getMobileTemplateScreenshot(tpl);
         const projects = (this.projects?.projects || []).filter(p => !p.deleted);
         if (!projects.length) {
             this.showToast('请先新建项目，再使用模板创建页面', true);
@@ -5602,7 +5802,7 @@ class DemoShell {
         if (shouldEnterProject) {
             this.enterProject(targetProjectId);
         }
-        this.openNewPageAgentFlow({ templateId, projectId: targetProjectId, targetDevice: 'mobile' }).then(() => {
+        this.openNewPageAgentFlow({ templateId, templateKind: 'style', projectId: targetProjectId }).then(() => {
             this.showToast(`已选择「${tpl.name}」，请补充页面需求后发送`);
         });
     }
@@ -5614,13 +5814,11 @@ class DemoShell {
         }
         const targetProjectId = await this.selectProjectForTemplate(tpl);
         if (!targetProjectId) return;
-        const isWeb = tpl.targetDevice === 'web';
+        const isWeb = tpl.targetDevice === 'web' && !tpl.custom;
         if (isWeb) {
-            this.newPageTargetDevice = 'web';
             this.newPageFrameworkId = tpl.id;
             try { window.localStorage.setItem(workspaceStorageKey('readify:pending-framework'), tpl.id); } catch {}
         } else {
-            this.newPageTargetDevice = 'mobile';
             this.newPageStyleId = tpl.id;
             try { window.localStorage.setItem(workspaceStorageKey('readify:pending-template'), tpl.id); } catch {}
         }
@@ -5631,8 +5829,8 @@ class DemoShell {
         this.openNewPageAgentFlow({
             templateId: isWeb ? 'default' : tpl.id,
             frameworkId: isWeb ? tpl.id : this.newPageFrameworkId,
+            templateKind: isWeb ? 'framework' : 'style',
             projectId: targetProjectId,
-            targetDevice: isWeb ? 'web' : 'mobile'
         }).then(() => {
             this.showToast(`已选择「${tpl.name}」，请补充页面需求后发送`);
         });
@@ -5653,6 +5851,7 @@ class DemoShell {
             if (!enabled && this.newPageFrameworkId === templateId) {
                 const fallback = this.getNewPageFrameworkOptions()[0];
                 if (fallback) this.newPageFrameworkId = fallback.id;
+                if (this.newPageTemplateKind === 'framework') this.setNewPageTemplateAuto();
             }
             this.renderTemplatesHome();
             this.showToast(`${enabled ? '已启用' : '已停用'}模板「${templateId}」`);
@@ -5776,7 +5975,7 @@ class DemoShell {
                 this.openSkillDetail(skill.id);
             });
             const btn = card.querySelector('[data-skill-apply]');
-            btn?.addEventListener('click', (event) => {
+            btn?.addEventListener('click', async (event) => {
                 event.stopPropagation();
                 if (!isEnabled) {
                     this.showToast('请先启用该 Skill 再应用', true);
@@ -5786,8 +5985,9 @@ class DemoShell {
                     this.clearActiveAgentSkill();
                 } else {
                     const agentSkill = this.getAgentSkill(skill.id);
+                    if (!await this.openFreshAgentWorkbench(skill.label || skill.id)) return;
                     this.agentActiveSkill = agentSkill || skill;
-                    this.renderActiveSkillBar?.();
+                    this.renderAgentWorkbench();
                     this.showToast(`已启用 Skill「${skill.label || skill.id}」`);
                 }
                 this.renderSkillsHome();
@@ -6133,19 +6333,8 @@ class DemoShell {
             this.showToast('请填写以 http(s):// 开头的网址', true);
             return;
         }
-        if (this.agentRunState?.active) {
-            this.showToast('Prota 正在执行任务，请稍后再试。', true);
-            return;
-        }
         this.closeSkillImportModal();
-        this.openAgentWorkbench();
-        const reusableSessionId = this.findReusableAgentSessionId({ sessionScope: 'global' });
-        if (reusableSessionId) {
-            await this.switchAgentSession(reusableSessionId);
-        } else {
-            await this.createAgentSession({ switchTo: true, title: '导入 Skill', sessionScope: 'global' });
-        }
-        await this.applyAgentGlobalContext();
+        if (!await this.openFreshAgentWorkbench('导入 Skill')) return;
         this.agentActiveSkill = null;
         const prompt = `请从这个网址导入 Skill 到 .claude/skills/：${rawUrl}`;
         if (this.agentInput) this.agentInput.value = prompt;
@@ -6260,6 +6449,13 @@ class DemoShell {
             this.pageNavSection.removeAttribute('hidden');
             this.projectNavSection.setAttribute('hidden', 'true');
 
+            if (this.pageSearchProjectId !== this.activeProjectId) {
+                this.pageSearchProjectId = this.activeProjectId;
+                if (this.pageSearchInput) this.pageSearchInput.value = '';
+            }
+            const pageSearchQuery = this.pageSearchInput?.value || '';
+            const isSearchingPages = Boolean(normalizePageSearch(pageSearchQuery));
+            if (this.pageSearchClear) this.pageSearchClear.hidden = !pageSearchQuery;
             this.pageListEl.innerHTML = '';
             const sortedPages = [...(this.projects?.pages || [])].sort((left, right) => {
                 const leftOrder = Number(left.order) || 0;
@@ -6270,10 +6466,21 @@ class DemoShell {
             const activePages = this.getActivePagesSorted();
             const deletedPages = sortedPages.filter((page) => page.deleted);
 
-            this.getOrderedPageTreeItems(null, 0, this.getProjectRecord(), { includeCollapsed: false }).forEach(item => {
+            const pageTreeItems = filterPageTree(
+                this.getOrderedPageTreeItems(null, 0, this.getProjectRecord(), { includeCollapsed: isSearchingPages }),
+                pageSearchQuery
+            );
+            if (isSearchingPages && !pageTreeItems.length) {
+                const empty = document.createElement('li');
+                empty.className = 'page-search-empty';
+                empty.setAttribute('role', 'status');
+                empty.textContent = '未找到匹配页面';
+                this.pageListEl.appendChild(empty);
+            }
+            pageTreeItems.forEach(item => {
                 const li = document.createElement('li');
                 li.className = `nav-item nav-tree-item${this.pageActionMenuOpenId === item.id ? ' is-menu-open' : ''}`;
-                li.draggable = true;
+                li.draggable = !isSearchingPages;
                 li.dataset.dragType = item.type;
                 li.dataset.dragId = item.id;
                 li.dataset.parentId = item.type === 'folder'
@@ -6287,7 +6494,7 @@ class DemoShell {
                 if (item.type === 'folder') {
                     row.innerHTML = `
                         <span class="nav-link__label">
-                            <button type="button" class="nav-tree-toggle${item.folder.collapsed ? ' is-collapsed' : ''}" data-folder-toggle="${this.escapeHtml(item.id)}" title="${item.folder.collapsed ? '展开文件夹' : '收起文件夹'}" aria-label="${item.folder.collapsed ? '展开文件夹' : '收起文件夹'}" aria-expanded="${item.folder.collapsed ? 'false' : 'true'}">
+                            <button type="button" class="nav-tree-toggle${(!isSearchingPages && item.folder.collapsed) ? ' is-collapsed' : ''}" data-folder-toggle="${this.escapeHtml(item.id)}" title="${(!isSearchingPages && item.folder.collapsed) ? '展开文件夹' : '收起文件夹'}" aria-label="${(!isSearchingPages && item.folder.collapsed) ? '展开文件夹' : '收起文件夹'}" aria-expanded="${(!isSearchingPages && item.folder.collapsed) ? 'false' : 'true'}">
                                 <svg class="folder-icon folder-icon--open" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19l2.76-7.35A1 1 0 0 1 8.69 11H20.3a1 1 0 0 1 .94 1.35l-2.26 6a1 1 0 0 1-.94.65H5Z"></path><path d="M3 6a2 2 0 0 1 2-2h4l3 3h7a2 2 0 0 1 2 2v2H8.69a1 1 0 0 0-.93.65L5 19H3V6Z"></path></svg>
                                 <svg class="folder-icon folder-icon--closed" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h4l3 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6Z"></path></svg>
                             </button>
@@ -6447,7 +6654,7 @@ class DemoShell {
         const projectId = trimmedName.toLowerCase().replace(/[^a-z0-9_\-]/g, '') || `proj-${Date.now()}`;
 
         try {
-            const response = await fetch('http://localhost:8080/api/create-project', {
+            const response = await fetch('/api/create-project', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId, projectName: trimmedName })
@@ -6476,7 +6683,7 @@ class DemoShell {
         });
         if (!confirmed) return;
         try {
-            const response = await fetch('http://localhost:8080/api/delete-project', {
+            const response = await fetch('/api/delete-project', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId, deletedAt: new Date().toISOString() })
@@ -6496,7 +6703,7 @@ class DemoShell {
 
     async restoreProject(projectId) {
         try {
-            const response = await fetch('http://localhost:8080/api/restore-project', {
+            const response = await fetch('/api/restore-project', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId })
@@ -6523,7 +6730,7 @@ class DemoShell {
         });
         if (!confirmed) return;
         try {
-            const response = await fetch('http://localhost:8080/api/force-delete-project', {
+            const response = await fetch('/api/force-delete-project', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId })
@@ -6549,7 +6756,7 @@ class DemoShell {
         const trimmed = (newName || '').trim();
         if (!trimmed || trimmed === (proj.name || proj.id)) return;
         try {
-            const response = await fetch('http://localhost:8080/api/rename-project', {
+            const response = await fetch('/api/rename-project', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId, newName: trimmed })
@@ -6579,7 +6786,7 @@ class DemoShell {
             return;
         }
         try {
-            const response = await fetch('http://localhost:8080/api/rename-project-id', {
+            const response = await fetch('/api/rename-project-id', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId, newProjectId: trimmed })
@@ -6717,7 +6924,7 @@ class DemoShell {
 
     handlePageTreeDragStart(event) {
         const item = event.target.closest('[data-drag-type][data-drag-id]');
-        if (!item || event.target.closest('button')) {
+        if (normalizePageSearch(this.pageSearchInput?.value) || !item || event.target.closest('button')) {
             event.preventDefault();
             return;
         }
@@ -6937,8 +7144,7 @@ class DemoShell {
         this.activeVersion = version;
         const page = this.projects.pages.find(p => p.id === this.activePageId);
 
-        // Clear feedback items on version switch
-        if (this.feedbackItems.length > 0) {
+        if (!this.agentSessionId && this.feedbackItems.length > 0) {
             this.feedbackItems = [];
             this.renderFeedbackPanel();
         }
@@ -6955,12 +7161,20 @@ class DemoShell {
         this.resetPrdDocumentState();
         this.renderAnnotationDrawer();
         this.clearAnnotationMarkers();
+        this.trackingReview.load();
 
         // Load iframe
+        this.trackingReview.stop();
         const cacheBuster = this.isShareMode && this.shareConfig.generatedAt
             ? `?t=${encodeURIComponent(this.shareConfig.generatedAt)}`
             : `?t=${Date.now()}`;
-        const relativePath = `/src/pages/${this.activeProjectId}/${this.activePageId}/${version}/index.html${cacheBuster}`;
+        const sharePage = this.isShareMode && this.shareConfig.mode === 'folder'
+            ? this.shareConfig.pages?.find(item => item.id === this.activePageId || item.pageId === this.activePageId)
+            : this.shareConfig;
+        const snapshotEntry = this.isShareMode && sharePage?.canvasEntryPath;
+        const entryPath = typeof snapshotEntry === 'string' && /^__prota_canvas\/[a-f0-9]{64}\/src\/pages\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\/v\d+\/index\.html$/.test(snapshotEntry)
+            ? '/' + snapshotEntry : `/src/pages/${this.activeProjectId}/${this.activePageId}/${version}/index.html`;
+        const relativePath = entryPath + cacheBuster;
         this.mainIframe.src = relativePath;
 
         // In folder share mode, sync per-page share metadata so existing share-mode code paths
@@ -6968,6 +7182,7 @@ class DemoShell {
         if (this.isShareMode && this.shareConfig.mode === 'folder') {
             const meta = this.getActiveFolderSharePageMeta(this.activePageId, version);
             this.shareConfig.annotations = meta?.annotations ? [...meta.annotations] : null;
+            this.shareConfig.tracking = meta?.tracking || null;
             this.shareConfig.prdContent = meta?.prdContent ?? null;
             this.shareConfig.prdPath = meta?.prdPath ?? null;
             this.shareConfig.prdFilename = meta?.prdFilename ?? null;
@@ -7011,7 +7226,7 @@ class DemoShell {
         });
         if (!confirmed) return;
         try {
-            const response = await fetch('http://localhost:8080/api/delete-page', {
+            const response = await fetch('/api/delete-page', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId: this.activeProjectId, pageId, deletedAt: new Date().toISOString() })
@@ -7036,7 +7251,7 @@ class DemoShell {
         const page = this.getPageRecord(pageId);
         if (!page || !page.deleted) return;
         try {
-            const response = await fetch('http://localhost:8080/api/restore-page', {
+            const response = await fetch('/api/restore-page', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId: this.activeProjectId, pageId })
@@ -7063,7 +7278,7 @@ class DemoShell {
         });
         if (!confirmed) return;
         try {
-            const response = await fetch('http://localhost:8080/api/force-delete-page', {
+            const response = await fetch('/api/force-delete-page', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId: this.activeProjectId, pageId })
@@ -7115,7 +7330,7 @@ class DemoShell {
         const trimmed = (newName || '').trim();
         if (!trimmed || trimmed === (page.name || page.id)) return;
         try {
-            const response = await fetch('http://localhost:8080/api/rename-page', {
+            const response = await fetch('/api/rename-page', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ projectId: this.activeProjectId, pageId, newName: trimmed })
@@ -7137,7 +7352,7 @@ class DemoShell {
         }
     }
 
-    async openNewPageAgentFlow({ templateId = 'default', frameworkId = this.newPageFrameworkId, projectId = this.activeProjectId, targetDevice = 'infinite-canvas' } = {}) {
+    async openNewPageAgentFlow({ templateId = 'default', frameworkId = null, templateKind = null, projectId = this.activeProjectId } = {}) {
         await this.loadTemplatesData();
         if (projectId) {
             this.activeProjectId = projectId;
@@ -7146,17 +7361,24 @@ class DemoShell {
         this.newPageStyleId = templateId || 'default';
         this.newPageFrameworkId = this.getNewPageFrameworkOptions().some((item) => item.id === frameworkId)
             ? frameworkId
-            : 'ant-design-skill';
-        this.newPageTargetDevice = this.normalizeNewPageMode(targetDevice);
-        this.newPageStyleDropdownOpen = false;
-        this.openAgentWorkbench();
-        const reusableSessionId = this.findReusableAgentSessionId({ sessionScope: 'global' });
-        if (reusableSessionId) {
-            await this.switchAgentSession(reusableSessionId, { awaitRefresh: true });
-        } else {
-            await this.createAgentSession({ switchTo: true, title: '新增页面', sessionScope: 'global', awaitRefresh: true });
+            : null;
+        this.newPageTemplateKind = templateKind === 'framework' || templateKind === 'style'
+            ? templateKind
+            : templateId !== 'default' ? 'style' : 'auto';
+        // Auto means genuinely unstyled. Clear stale selections left by an
+        // earlier template run so they cannot leak into the next task or its
+        // prompt after a refresh.
+        if (this.newPageTemplateKind === 'auto') {
+            this.newPageStyleId = 'default';
+            this.newPageFrameworkId = null;
+            try {
+                window.localStorage.removeItem(workspaceStorageKey('readify:pending-template'));
+                window.localStorage.removeItem(workspaceStorageKey('readify:pending-framework'));
+            } catch {}
         }
-        await this.applyAgentGlobalContext();
+        this.newPageTargetDevice = 'infinite-canvas';
+        this.newPageStyleDropdownOpen = false;
+        if (!await this.openFreshAgentWorkbench('新增页面')) return;
         const skill = this.getAgentSkill('create-new-page');
         if (skill) {
             this.agentActiveSkill = skill;
@@ -7169,36 +7391,32 @@ class DemoShell {
         this.agentInput?.focus();
     }
 
-    async applyAgentGlobalContext() {
-        const globalContext = this.getAgentGlobalContext();
-        try {
-            if (this.agentSessionId) {
-                await this.agentApi.setContext(this.agentSessionId, globalContext);
-            }
-            this.agentSessionContext = {
-                projectId: globalContext.projectId,
-                pageId: '__global__',
-                version: 'workspace',
-                globalContext: true
-            };
-            this.agentSessionScope = 'global';
-        } catch (error) {
-            console.warn('Failed to sync new-page global context:', error);
-        }
-    }
-
     async startNewAgentSessionFlow() {
-        this.openAgentWorkbench();
-        const context = this.getAgentContext();
-        const reusableSessionId = this.findReusableAgentSessionId({ sessionScope: 'page', context });
-        if (reusableSessionId) {
-            await this.switchAgentSession(reusableSessionId);
-        } else {
-            await this.createAgentSession({ switchTo: true, title: '新会话', sessionScope: 'page' });
+        if (this._agentCreatingSession) return;
+        this._agentCreatingSession = true;
+        if (this.agentNewSessionBtn) {
+            this.agentNewSessionBtn.disabled = true;
+            this.agentNewSessionBtn.setAttribute('aria-busy', 'true');
+            this.agentNewSessionBtn.title = '正在创建会话…';
         }
-        this.agentActiveSkill = null;
-        this.renderAgentWorkbench();
-        this.agentInput?.focus();
+        this.openAgentWorkbench();
+        try {
+            const sessionScope = this.currentTopView === 'page' ? 'page' : 'global';
+            await this.createAgentSession({ switchTo: true, title: '新会话', sessionScope, awaitRefresh: true });
+            this.agentActiveSkill = null;
+            this.renderAgentWorkbench();
+            this.agentInput?.focus();
+        } catch (error) {
+            console.warn('Failed to create agent session:', error);
+            this.showToast(`新增会话失败：${error instanceof Error ? error.message : String(error)}`, true);
+        } finally {
+            this._agentCreatingSession = false;
+            if (this.agentNewSessionBtn) {
+                this.agentNewSessionBtn.disabled = false;
+                this.agentNewSessionBtn.removeAttribute('aria-busy');
+                this.agentNewSessionBtn.title = '新增会话';
+            }
+        }
     }
 
     // Browser authorization and setup run directly through the local service.
@@ -7207,6 +7425,7 @@ class DemoShell {
     }
 
     async startPrdGeneration() {
+        if (!await this.openPageAgentWorkbench()) return;
         if (this.agentRunState.active) {
             this.showToast('Prota 正在执行任务，请稍后再生成 PRD。', true);
             return;
@@ -7214,9 +7433,6 @@ class DemoShell {
 
         const skill = this.getAgentSkill('generate-business-prd') || this.getAgentSkill('generate-product-doc');
         this.agentActiveSkill = skill || null;
-        this.openAgentWorkbench();
-
-        await this.ensureAgentSession({ sessionScope: 'page' });
 
         if (this.agentInput) {
             this.agentInput.value = skill?.defaultStarter || '请基于当前页面版本的用户 Prompt、Demo 源码、用户标注、DOM 映射和逐功能原图截图，生成业务视角的 AI-Ready PRD。';
@@ -7370,7 +7586,15 @@ class DemoShell {
             try { installProtaMobileFrameFit(this.mainIframe.contentWindow); }
             catch (error) { console.warn('Mobile preview fitting unavailable:', error); }
         }
+        // Arm the gesture shortcuts before any async work: right-click entry
+        // must work the moment the document is interactive, not only after
+        // every subresource finishes loading.
+        this.injectIframeShortcutBridge();
         await this.loadAnnotations();
+        if (this.trackingReview?.visible()) {
+            if (this.trackingReview.key() !== this.trackingReview.lastContextKey) await this.trackingReview.load();
+            else { this.trackingReview.bindFrames(); this.trackingReview.paint(); this.trackingReview.updateStatuses(); }
+        }
         this.injectIframeShortcutBridge();
         this.syncAnnotationButtonState(this.annotationMode);
 
@@ -7383,17 +7607,43 @@ class DemoShell {
         this.refreshAnnotationUI();
     }
 
+    // The load-event path only arms the demo document after every subresource
+    // finishes, leaving a dead window where double right-click does nothing
+    // (the first click opens the native menu, the second just closes it). This
+    // watchdog arms each new document as soon as its body exists. A blocking
+    // script (including one waiting on a remote stylesheet) can leave an already
+    // visible page in `loading` indefinitely, so do not wait for `interactive`.
+    startShortcutBridgeWatchdog() {
+        if (this._shortcutBridgeWatchdog) return;
+        this._shortcutBridgeWatchdog = setInterval(() => {
+            if (this.isShareMode || !this.mainIframe?.contentDocument) return;
+            try {
+                const doc = this.mainIframe.contentDocument;
+                if (!doc?.body) return;
+                if (doc.getElementById('__readify_shortcut_bridge')) return;
+                // Legacy canvases expose their stage before their runtime and
+                // canvas-data script are parsed. Leave their gestures alone too.
+                if (this.isInfiniteCanvasPage()
+                    || (doc.getElementById('stage') && doc.getElementById('world'))) return;
+                this.injectIframeShortcutBridge();
+            } catch {}
+        }, 150);
+    }
+
     injectIframeShortcutBridge(context = null) {
         const iframeDoc = context?.document || this.mainIframe.contentDocument;
         if (!iframeDoc || !iframeDoc.body) return;
 
-        const existing = iframeDoc.getElementById('__readify_shortcut_bridge');
-        if (existing) existing.remove();
+        // The early-injection poll may have already armed this document; keep its
+        // listeners instead of stacking a second copy of the bridge.
+        if (iframeDoc.getElementById('__readify_shortcut_bridge')) return;
 
         const script = iframeDoc.createElement('script');
         script.id = '__readify_shortcut_bridge';
         const enableAnnotationShortcuts = !this.isShareMode && !this.isInfiniteCanvasPage();
         script.textContent = `(function() {
+            if (window.__readifyAnnotationBridgeArmed) return;
+            window.__readifyAnnotationBridgeArmed = true;
             var enableAnnotationShortcuts = ${enableAnnotationShortcuts ? 'true' : 'false'};
             window.__readifyAnnotationRightClick = null;
             
@@ -7536,7 +7786,12 @@ class DemoShell {
     }
 
     async upgradeCanvasEditorIfNeeded({ force = false } = {}) {
-        if (this.agentRunState?.active || this.previewController?.busy) return;
+        const retryWhenIdle = () => {
+            if (!this._canvasMigrationRetry && typeof setTimeout === 'function') {
+                this._canvasMigrationRetry = setTimeout(() => { this._canvasMigrationRetry = null; this.upgradeCanvasEditorIfNeeded(); }, 1200);
+            }
+        };
+        if (this.agentRunState?.active || this.previewController?.busy) { retryWhenIdle(); return; }
         if (this.isShareMode || !this.isInfiniteCanvasPage() || this._canvasUpgradePending) return;
         let context;
         try {
@@ -7546,23 +7801,37 @@ class DemoShell {
             const expected = `/src/pages/${context.projectId}/${context.pageId}/${context.version}/index.html`;
             if (!frame || decodeURI(frame.location.pathname) !== expected || doc.readyState === 'loading') return;
             const editor = frame.protaCanvas;
+            const sharedEntry = doc.querySelector('script[data-prota-canvas-shell="shared-v1"]')?.getAttribute?.('data-prota-canvas-shell') === 'shared-v1';
+            if (sharedEntry && !editor) {
+                if (force) { frame.location.reload(); return; }
+                if (!frame.__protaCanvasReadyHook) {
+                    frame.__protaCanvasReadyHook = true;
+                    frame.addEventListener('prota:canvas-ready', () => this.upgradeCanvasEditorIfNeeded(), { once: true });
+                }
+                return;
+            }
             // pageMode is shared by all versions. A historical version may still
             // be a standard demo, so only repair a version that owns a canvas.
             // Keep the script check: a broken editor may not publish its globals.
             const hasCanvasDocument = frame.PROTA_CANVAS || doc.querySelector('script[src$="canvas-data.js"]');
             if (!editor && !hasCanvasDocument) return;
-            if (editor?.isDirty?.()) return;
+            if (editor?.isDirty?.()) { retryWhenIdle(); return; }
             // A draft offered for recovery is also unsaved work, even if the
             // old editor has not initialized or reports a clean baseline.
             try {
                 const draft = JSON.parse(frame.localStorage.getItem('prota-canvas-draft:' + frame.location.pathname) || 'null');
-                if (draft?.state && JSON.stringify(draft.state.nodes) !== JSON.stringify(frame.PROTA_CANVAS?.nodes)) return;
+                if (draft?.state && JSON.stringify(draft.state.nodes) !== JSON.stringify(frame.PROTA_CANVAS?.nodes)) { retryWhenIdle(); return; }
             } catch { return; }
+            if (editor?.shellFormat === 'shared-v1' && !frame.__protaCanvasLegacyEntry) {
+                // The server resolves the current content-hashed runtime; never copy editor files.
+                if (force) frame.location.reload();
+                return;
+            }
             // A partial installation may fail before publishing protaCanvas. Do not require
             // the broken editor to initialize before allowing its resources to be repaired.
-            const healthy = editor?.runtimeVersion >= 33 && editor?.previewSyncVersion >= 2 && frame.CanvasConnections?.editorVersion >= 6 && frame.CanvasDomain?.schemaVersion === 2 && frame.CanvasCore && frame.ProtaCanvasIcons && frame.CanvasMarkdown && frame.CanvasMarkdownEditor && frame.marked
+            const healthy = editor?.runtimeVersion >= 66 && editor?.colorControlVersion >= 2 && editor?.previewSyncVersion >= 2 && frame.CanvasConnections?.editorVersion >= 22 && frame.CanvasDomain?.schemaVersion === 2 && frame.CanvasBoardState && frame.CanvasCore && frame.CanvasFlowShapes && frame.CanvasFlowQuickCreate && frame.ProtaCanvasIcons && frame.CanvasMarkdown && frame.CanvasMarkdownEditor && frame.marked
                 && doc.querySelector('link[href*="styles.css"]')?.sheet;
-            if (healthy && !force) return;
+            if (healthy && !force && !frame.__protaCanvasLegacyEntry) return;
             const key = `${context.projectId}/${context.pageId}/${context.version}`;
             this._canvasUpgradeAttempts ||= new Set();
             if (!force && this._canvasUpgradeAttempts.has(key)) return;
@@ -7572,8 +7841,17 @@ class DemoShell {
                 method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(context)
             });
             const result = await response.json();
+            if (response.status === 423) { this._canvasUpgradeAttempts.delete(key); retryWhenIdle(); return; }
             if (!response.ok) throw new Error(result.error || '修复失败');
-            if (Number(result.runtimeVersion) < 33) throw new Error('本地服务尚未更新，请重启 Prota 后点击修复重试。');
+            if (result.deferred) return;
+            if (!result.shellFormat && Number(result.runtimeVersion) < 66) throw new Error('本地服务尚未更新，请重启 Prota 后点击修复重试。');
+            // A service started before an editor update reports the template's version yet copies
+            // from its stale file list. Reload only if every script of the installed entry exists.
+            const base = `/src/pages/${context.projectId}/${context.pageId}/${context.version}/`;
+            const entry = await (await fetch(base + 'index.html', { cache: 'no-store' })).text();
+            const scripts = [...entry.matchAll(/<script src="\.\/([\w.-]+\.js)"/g)].map(match => match[1]);
+            const installed = await Promise.all(scripts.map(name => fetch(base + name, { method: 'HEAD', cache: 'no-store' }).then(r => r.ok, () => false)));
+            if (installed.includes(false)) throw new Error('本地服务尚未更新，请重启 Prota 后点击修复重试。');
             if (context.projectId === this.activeProjectId && context.pageId === this.activePageId && context.version === this.activeVersion) {
                 this.mainIframe.contentWindow.location.reload();
             }
@@ -7598,29 +7876,40 @@ class DemoShell {
         } catch(error){source.postMessage({type:'prota:canvas-rename-result',name:data.previous,error:error.message},location.origin);}
     }
 
-    async focusExistingCanvasAgent(source) {
+    async focusExistingCanvasAgent(source, adaptBoardState = false) {
         try {
-            const context = this.getAgentContext();
+            let context = this.getAgentContext();
             const ids = new Set((context.canvasSelection || []).map(node => node.id));
             const samePage = item => item?.projectId === context.projectId && item?.pageId === context.pageId && item?.version === context.version;
             const currentScope = this._canvasRunScope || this.agentSessionContext;
             const currentMatches = this.agentRunState?.active && samePage(currentScope)
                 && (!ids.size || (currentScope?.canvasSelection || []).some(node => ids.has(node.id)));
-            if (!currentMatches && ids.size) {
-                const running = (this.agentSessionsList || []).find(session => samePage(session)
+            const runningSession = !currentMatches && ids.size
+                ? (this.agentSessionsList || []).find(session => samePage(session)
                     && ['running', 'waiting_approval', 'waiting_user_answer'].includes(session.status)
-                    && (session.canvasTargetIds || []).some(id => ids.has(id)));
-                if (running) await this.switchAgentSession(running.id, { awaitRefresh: true });
-                else if (this.agentRunState?.active) await this.createAgentSession({ switchTo: true, sessionScope: 'page', awaitRefresh: true });
-            }
+                    && (session.canvasTargetIds || []).some(id => ids.has(id)))
+                : null;
+            const sessionId = await this.openPageAgentWorkbench({ context, runningSession });
+            if (!sessionId) return;
             if (!this.agentRunState?.active) {
-                if (this.agentSessionId) await this.agentApi.setContext(this.agentSessionId, context);
+                const previous = samePage(this.agentSessionContext) ? this.getAgentCanvasContextSelection() : [];
+                const merged = new Map(previous.map(node => [node.id, node]));
+                for (const node of context.canvasSelection || []) merged.set(node.id, node);
+                if (merged.size > 100) throw new Error('一个会话最多关联 100 个画布对象，请先移除部分上下文。');
+                context = { ...context, canvasSelection: [...merged.values()] };
+                this.setAgentCanvasContextSelection(context, context.canvasSelection);
                 this.agentSessionContext = context;
                 this.agentSessionScope = 'page';
                 this.agentActiveSkill = null;
+                await this.agentApi.setContext(sessionId, context);
+                if (sessionId !== this.agentSessionId) return;
             }
-            this.openAgentWorkbench();
             this.updateAgentContextLabel();
+            if (adaptBoardState && this.agentInput && !this.agentRunState?.active) {
+                const request = '为选中画板适配固定状态。先读当前版本 README.md 的「画板固定状态」契约，实现 window.ProtaBoardState = { version: 1, capture(), restore(data) }。覆盖页面、弹窗、标签、表单和演示数据；恢复只还原状态，不重放点击、提交或请求。保留现有交互和其他画板，不自动固定状态。';
+                this.agentInput.value = this.agentInput.value.trim() ? this.agentInput.value + '\n\n' + request : request;
+                this.agentInput.dispatchEvent(new Event('input', {bubbles:true}));
+            }
             this.agentInput?.focus();
         } catch (error) {
             source.postMessage({ type: 'prota:canvas-agent-error', error: error.message || '无法打开当前 Agent' }, location.origin);
@@ -7776,7 +8065,7 @@ class DemoShell {
             selector: copyTarget && copyTarget !== this.pendingAnnotation.element
                 ? this.buildElementSelector(copyTarget)
                 : this.pendingAnnotation.selector,
-            originalText,
+            originalText: copyTarget?.children?.length === 0 ? copyTarget.textContent : originalText,
             tagName: copyTarget?.tagName || this.pendingAnnotation.meta?.tagName || '',
             id: copyTarget?.id || '',
             className: copyTarget?.className || ''
@@ -7869,64 +8158,51 @@ class DemoShell {
     }
 
     async syncAnnotationCopyToCode() {
-        if (!this.pendingAnnotation || !this.annotationPanel) return;
+        if (!this.pendingAnnotation || !this.annotationPanel || this._copySaving) return;
         const copy = this.getSelectedAnnotationCopy();
         const input = this.annotationCopyPanel?.querySelector('.annotation-copy-panel__input');
-        const nextText = String(input?.value || '').trim();
-        if (!copy?.originalText) {
-            this.showToast('当前元素没有可修改的文本', true);
-            return;
+        const nextText = String(input?.value ?? '');
+        if (!copy?.originalText || !nextText || nextText === copy.originalText) {
+            this.showToast('请输入有变化的文案', true); return;
         }
-        if (!nextText) {
-            this.showToast('请输入新文案', true);
-            return;
+        const context = this._copyEditContext;
+        if (!context || context.selector !== copy.selector || context.originalText !== copy.originalText) {
+            this.showToast('目标已变化，请重新选择', true); return;
         }
-        if (nextText === copy.originalText) {
-            this.showToast('文案没有变化', true);
-            return;
-        }
-
+        this._copySaving = true;
+        const button = this.annotationCopyPanel.querySelector('.annotation-copy-panel__sync');
+        button.disabled = true;
         try {
-            const response = await fetch('http://localhost:8080/api/copy-edits', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    projectId: this.activeProjectId,
-                    pageId: this.activePageId,
-                    version: this.activeVersion,
-                    changes: [{
-                        selector: copy.selector,
-                        originalText: copy.originalText,
-                        nextText,
-                        tagName: copy.tagName,
-                        id: copy.id,
-                        className: copy.className,
-                        htmlSnippet: this.captureElementContext(copy.selector)?.htmlSnippet || ''
-                    }]
-                })
-            });
-
-            if (!response.ok) {
-                throw new Error(await response.text() || '同步文案失败');
+            await context.baseline;
+            // Preserve an operation ID across timeouts; a different payload gets a new ID.
+            if (context.nextText !== nextText) { context.clientEditId = crypto.randomUUID(); context.nextText = nextText; }
+            const request = { clientEditId: context.clientEditId, ...context.scope,
+                target: { type: 'page' }, element: { ...copy, nextText, outerHtmlSnippet: context.snippet },
+                ...(context.sha ? { expectedSourceSha256: context.sha } : {}) };
+            try { localStorage.setItem('prota-copy-edit-pending', JSON.stringify(request)); } catch {}
+            const result = await editRequest('', request);
+            if (result.status !== 'committed' && result.status !== 'verified') {
+                this.showToast(result.detail || '编辑已保留，暂未完成保存', true); return;
             }
-
-            const result = await response.json();
-            const item = Array.isArray(result.results) ? result.results[0] : null;
-            if (!item || (item.status !== 'updated' && item.status !== 'patched')) {
-                console.warn('[copy-edit] Copy edit was not synced:', item || result);
-                throw new Error(item?.reason || '没有在代码中找到可修改的文本');
-            }
-
-            this.showToast('文案已同步到代码');
+            this.showToast('已写入源码，预览确认中');
+            if (Object.entries(editScope(this)).some(([key, value]) => context.scope[key] !== value)) return;
             this.clearIframeSelection();
             this.annotationPanel.style.display = 'none';
-            this.hideAnnotationLinkTrigger();
-            this.hideAnnotationCopyPanel();
-            this.pendingAnnotation = null;
+            this.hideAnnotationLinkTrigger(); this.hideAnnotationCopyPanel(); this.pendingAnnotation = null;
+            const loaded = new Promise(resolve => {
+                const timer = setTimeout(() => resolve(false), 8000);
+                this.mainIframe.addEventListener('load', () => { clearTimeout(timer); resolve(true); }, { once: true });
+            });
             this.refreshCurrentDemo();
+            const reloaded = await loaded;
+            const verified = reloaded ? await verifyPreview(this, result) : result;
+            if (verified.status === 'verified') {
+                try { localStorage.removeItem('prota-copy-edit-pending'); } catch {}
+                this.showToast('已保存');
+            } else this.showToast('源码已保存，预览验证未通过，请刷新页面确认', true);
         } catch (error) {
             this.showToast(error instanceof Error ? error.message : String(error), true);
-        }
+        } finally { this._copySaving = false; button.disabled = false; }
     }
 
     async enterAnnotationMode(source = 'parent') {
@@ -8004,13 +8280,16 @@ class DemoShell {
     }
 
     isInfiniteCanvasPage() {
-        if (this.getPageRecord()?.pageMode === 'infinite-canvas') return true;
-        // Older/imported canvases may still carry mobile metadata. Inspect the
-        // loaded editor so annotation never targets its outer canvas controls.
+        // pageMode is shared by all versions: a historical version can still be
+        // a normal page. The loaded version's document owns annotation routing.
+        // Likewise, imported canvases may still carry mobile metadata.
         try {
             const frame = this.mainIframe?.contentWindow;
-            return Boolean(frame?.protaCanvas || (frame?.document?.querySelector('script[src$="canvas-data.js"]')
-                && frame.document.getElementById('stage') && frame.document.getElementById('world')));
+            const doc = frame?.document;
+            if (!doc?.body) return this.getPageRecord()?.pageMode === 'infinite-canvas';
+            return Boolean(frame.protaCanvas || frame.PROTA_CANVAS
+                || (doc.getElementById('stage') && doc.getElementById('world'))
+                || doc.querySelector('script[src$="canvas-data.js"]'));
         } catch {
             return false;
         }
@@ -8131,7 +8410,7 @@ class DemoShell {
     readDocDrawerMode() {
         try {
             const mode = window.localStorage.getItem(workspaceStorageKey('readify:doc-drawer-mode'));
-            return ['prd', 'annotations'].includes(mode) ? mode : 'prd';
+            return ['prd', 'annotations', 'tracking'].includes(mode) ? mode : 'prd';
         } catch (error) {
             return 'prd';
         }
@@ -8255,8 +8534,12 @@ class DemoShell {
     }
 
     setDocDrawerMode(mode, { open = false, forceReload = false } = {}) {
-        this.docDrawerMode = ['prd', 'diagram', 'mindmap', 'annotations'].includes(mode) ? mode : 'annotations';
-        if (['prd', 'diagram', 'mindmap'].includes(this.docDrawerMode)) {
+        const preserveWidth = this.annotationDrawer?.classList.contains('is-visible');
+        if (preserveWidth && !this.prdDrawerFullscreen && this.annotationDrawer.parentElement.clientWidth > 900) {
+            this.applyPrdDrawerWidth(this.annotationDrawer.getBoundingClientRect().width);
+        }
+        this.docDrawerMode = ['prd', 'diagram', 'mindmap', 'annotations', 'tracking'].includes(mode) ? mode : 'annotations';
+        if (!preserveWidth && ['prd', 'diagram', 'mindmap'].includes(this.docDrawerMode)) {
             const savedWidth = this.readPrdDrawerWidth();
             if (savedWidth !== null) {
                 this.applyPrdDrawerWidth(savedWidth);
@@ -8285,7 +8568,7 @@ class DemoShell {
     }
 
     openDocumentDrawer(mode = this.docDrawerMode, { forceReload = false, path = '' } = {}) {
-        this.docDrawerMode = ['prd', 'diagram', 'mindmap', 'annotations'].includes(mode) ? mode : 'annotations';
+        this.docDrawerMode = ['prd', 'diagram', 'mindmap', 'annotations', 'tracking'].includes(mode) ? mode : 'annotations';
         if (['prd', 'diagram', 'mindmap'].includes(this.docDrawerMode)) {
             const savedWidth = this.readPrdDrawerWidth();
             if (savedWidth !== null) {
@@ -8402,6 +8685,12 @@ class DemoShell {
     }
 
     updateDocDrawerTabs() {
+        const hideTabs = this.isShareMode && this.currentAnnotations.length === 0;
+        if (hideTabs && this.docDrawerMode === 'annotations') {
+            this.docDrawerMode = 'prd';
+        }
+        const tabList = this.docTabs[0]?.closest('[role="tablist"]');
+        if (tabList) tabList.hidden = hideTabs;
         this.docTabs.forEach((tab) => {
             const visibleMode = (this.docDrawerMode === 'diagram' || this.docDrawerMode === 'mindmap') ? 'prd' : this.docDrawerMode;
             const isActive = tab.dataset.docTab === visibleMode;
@@ -8413,7 +8702,16 @@ class DemoShell {
     updateDrawerToggleButton() {
         if (!this.docVisibilityBtn) return;
         const visible = this.shouldShowDocumentDrawer();
+        const target = visible
+            ? this.annotationDrawer?.querySelector('.annotation-drawer__header')
+            : this.docToggleHome;
+        if (target && this.docVisibilityBtn.parentElement !== target) {
+            const focused = document.activeElement === this.docVisibilityBtn;
+            target.append(this.docVisibilityBtn);
+            if (focused) this.docVisibilityBtn.focus({ preventScroll: true });
+        }
         this.docVisibilityBtn.classList.toggle('is-active', visible);
+        this.docVisibilityBtn.setAttribute('aria-expanded', String(visible));
         this.docVisibilityBtn.title = visible
             ? '隐藏文档面板'
             : '显示文档面板';
@@ -9068,7 +9366,7 @@ class DemoShell {
 
     async saveAnnotations(successMessage = '注解已保存') {
         try {
-            const resp = await fetch('http://localhost:8080/api/annotations', {
+            const resp = await fetch('/api/annotations', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -9279,7 +9577,7 @@ class DemoShell {
             let response = null;
             let callSuccess = false;
             try {
-                response = await fetch('http://localhost:8080/api/capture-screenshot', {
+                response = await fetch('/api/capture-screenshot', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
@@ -9321,7 +9619,7 @@ class DemoShell {
                         preferCurrentTab: true
                     });
                     const dataUrl = await this.capturePrototypeScreenshotDataUrl(stream);
-                    const saveResponse = await fetch('http://localhost:8080/api/prd-asset', {
+                    const saveResponse = await fetch('/api/prd-asset', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
@@ -9444,12 +9742,19 @@ class DemoShell {
             this.visibleAnnotations = [];
             this.renderAnnotationDrawer();
             this.renderAnnotationMarkers();
+            this.syncTrackingReview();
             return;
         }
 
         this.visibleAnnotations = this.collectVisibleAnnotations();
         this.renderAnnotationDrawer();
         this.renderAnnotationMarkers();
+        this.syncTrackingReview();
+    }
+
+    syncTrackingReview() {
+        if (this.trackingReview.visible()) this.trackingReview.start();
+        else this.trackingReview.stop();
     }
 
     refreshPendingAnnotationPosition() {
@@ -9468,15 +9773,8 @@ class DemoShell {
 
     canAgentAndDrawerCoexist() {
         const agentMinWidth = this.getCssVariable('--agent-panel-min-width', 360);
-        const viewportMinWidth = this.getCssVariable('--viewport-min-width', 440);
-
-        let docMinWidth = this.getCssVariable('--prd-drawer-min-width', 320);
-        if (this.docDrawerMode === 'annotations') {
-            docMinWidth = this.getCssVariable('--annotation-drawer-width', 360);
-        }
-
-        const minRequiredWidth = agentMinWidth + docMinWidth + viewportMinWidth;
-        return window.innerWidth >= minRequiredWidth;
+        const docMinWidth = this.getCssVariable('--prd-drawer-min-width', 320);
+        return window.innerWidth >= agentMinWidth + docMinWidth;
     }
 
     shouldShowInteractionDocs() {
@@ -10028,13 +10326,14 @@ class DemoShell {
         }
 
         this.annotationDrawer.classList.add('is-visible');
-        const isWideDocument = ['prd', 'diagram', 'mindmap'].includes(this.docDrawerMode);
+        this.updateDocDrawerTabs();
+        this.updateDrawerToggleButton();
         this.annotationDrawer.classList.toggle('is-prd-mode', this.docDrawerMode === 'prd');
         this.annotationDrawer.classList.toggle('is-drawio-mode', this.docDrawerMode === 'diagram');
         this.annotationDrawer.classList.toggle('is-mindmap-mode', this.docDrawerMode === 'mindmap');
-        this.annotationDrawer.classList.toggle('is-expanded', isWideDocument && this.docDrawerExpanded);
-        this.annotationDrawer.classList.toggle('is-fullscreen', isWideDocument && this.prdDrawerFullscreen);
-        this.annotationDrawer.classList.toggle('is-user-sized', isWideDocument && Number.isFinite(this.prdDrawerWidth));
+        this.annotationDrawer.classList.toggle('is-expanded', this.docDrawerExpanded);
+        this.annotationDrawer.classList.toggle('is-fullscreen', this.prdDrawerFullscreen);
+        this.annotationDrawer.classList.toggle('is-user-sized', Number.isFinite(this.prdDrawerWidth));
 
         if (this.docDrawerMode !== 'prd') {
             this.annotationDrawer.classList.remove('has-pinned-toc');
@@ -10044,7 +10343,6 @@ class DemoShell {
         }
 
         this.viewportContainer.classList.add('has-drawer');
-        this.updateDocDrawerTabs();
 
         if (this.docDrawerMode === 'prd') {
             this.renderPrdDrawer();
@@ -10081,6 +10379,10 @@ class DemoShell {
         if (this.prdDownloadBtn) this.prdDownloadBtn.hidden = true;
         if (this.prdExpandBtn) this.prdExpandBtn.hidden = true;
 
+        if (this.docDrawerMode === 'tracking') {
+            this.trackingReview.render();
+            return;
+        }
         const totalCount = this.currentAnnotations.length;
         const visibleCount = this.visibleAnnotations.length;
         const scopeControl = totalCount > 0
@@ -11069,7 +11371,7 @@ class DemoShell {
     }
 
     startPrdDrawerResize(event) {
-        if (!['prd', 'diagram', 'mindmap'].includes(this.docDrawerMode) || !this.annotationDrawer?.classList.contains('is-visible')) return;
+        if (!this.annotationDrawer?.classList.contains('is-visible')) return;
         const resizeBreakpoint = this.getCssVariable('--resize-breakpoint-width', 860);
         if ((window.innerWidth || 0) <= resizeBreakpoint) return;
 
@@ -11103,6 +11405,7 @@ class DemoShell {
     hideAnnotationDrawer() {
         if (!this.annotationDrawer) return;
         this.annotationDrawer.classList.remove('is-visible');
+        this.updateDrawerToggleButton();
         this.annotationDrawer.classList.remove('is-prd-mode', 'is-drawio-mode', 'is-mindmap-mode', 'is-expanded', 'is-user-sized', 'is-fullscreen', 'has-pinned-toc');
         this.viewportContainer.classList.remove('has-drawer');
         if (this.prdEditBtn) this.prdEditBtn.hidden = true;
@@ -11832,6 +12135,18 @@ class DemoShell {
         `;
         panel.querySelector('.annotation-copy-panel__sync')
             .addEventListener('click', () => this.syncAnnotationCopyToCode());
+        panel.querySelector('.annotation-copy-panel__input').addEventListener('input', (event) => {
+            const context = this._copyEditContext;
+            const copy = this.getSelectedAnnotationCopy();
+            if (!context || !copy) return;
+            context.nextText = event.target.value; context.clientEditId = crypto.randomUUID();
+            try {
+                localStorage.setItem('prota-copy-edit-pending', JSON.stringify({ ...context.scope,
+                    clientEditId: context.clientEditId, target: { type: 'page' },
+                    element: { ...copy, nextText: context.nextText, outerHtmlSnippet: context.snippet },
+                    ...(context.sha ? { expectedSourceSha256: context.sha } : {}) }));
+            } catch {}
+        });
         panel.querySelector('.annotation-copy-panel__input')
             .addEventListener('keydown', (event) => {
                 if (event.key === 'Enter') {
@@ -11856,6 +12171,25 @@ class DemoShell {
         const input = panel.querySelector('.annotation-copy-panel__input');
         if (input) input.value = copyText;
         panel.hidden = false;
+        const copy = this.getSelectedAnnotationCopy();
+        if (copy) {
+            const context = { ...copy, scope: editScope(this), snippet: this.getEditableCopyTarget(this.pendingAnnotation.element)?.outerHTML || '' };
+            const request = { ...context.scope, clientEditId: crypto.randomUUID(), target: { type: 'page' },
+                element: { ...copy, nextText: copy.originalText, outerHtmlSnippet: context.snippet } };
+            context.baseline = editRequest('/baseline', request).then(result => { context.sha = result.sourceSha256; });
+            context.baseline.catch(() => {});
+            try {
+                const draft = JSON.parse(localStorage.getItem('prota-copy-edit-pending') || 'null');
+                if (draft && Object.entries(context.scope).every(([key, value]) => draft[key] === value)
+                    && draft.element.selector === copy.selector && draft.element.originalText === copy.originalText) {
+                    input.value = draft.element.nextText;
+                    context.nextText = draft.element.nextText; context.clientEditId = draft.clientEditId;
+                    context.baseline = Promise.resolve(); context.sha = draft.expectedSourceSha256;
+                    context.snippet = draft.element.outerHtmlSnippet;
+                }
+            } catch {}
+            this._copyEditContext = context;
+        }
         if (this.annotationPanel) {
             const annotationWidth = this.annotationPanel.offsetWidth
                 || parseFloat(getComputedStyle(this.annotationPanel).width)
@@ -12048,7 +12382,7 @@ class DemoShell {
         };
     }
 
-    addFeedbackFromAnnotation() {
+    async addFeedbackFromAnnotation() {
         if (!this.annotationPanel) return;
         const description = this.annotationPanel.querySelector('.annotation-dialog__textarea').value.trim();
         if (!description) {
@@ -12058,8 +12392,10 @@ class DemoShell {
         if (!this.pendingAnnotation) return;
 
         const { selector, meta, target } = this.pendingAnnotation;
+        const pending = this.pendingAnnotation;
         const elementContext = this.captureElementContext(selector, meta, target);
 
+        if (!await this.openPageAgentWorkbench() || this.pendingAnnotation !== pending) return;
         this.feedbackItems.push({
             selector,
             meta,
@@ -12070,7 +12406,6 @@ class DemoShell {
         });
 
         this.cancelAnnotation();
-        this.openAgentWorkbench();
         this.renderFeedbackPanel();
         this.showToast('反馈已添加，可继续选择其他元素');
     }
@@ -12201,56 +12536,85 @@ class DemoShell {
         }
     }
 
-    async loadAgentSessions({ prewarm = false, reset = true } = {}) {
+    loadAgentSessions({ prewarm = false, reset = true } = {}) {
         const query = (this.agentSessionSearch || '').trim();
-        const cached = query ? [] : this.getCachedAgentSessionList();
-        if (reset && cached.length && !this.agentSessionsList.length) {
-            this.agentSessionsList = cached;
+        reset = reset || query !== (this._agentSessionListQuery || '');
+        const pending = this._agentSessionListTask;
+        if (pending?.query === query) {
+            // Refresh after an append has committed, so its new range is retained.
+            if (reset && !pending.reset) return pending.promise.then(() => {
+                if (query === (this.agentSessionSearch || '').trim()) return this.loadAgentSessions({ prewarm, reset });
+            });
+            return pending.promise;
         }
+        const task = { query, reset, promise: null };
+        this._agentSessionListTask = task;
+        task.promise = this.fetchAgentSessionList({ prewarm, reset, query }).finally(() => {
+            if (this._agentSessionListTask === task) this._agentSessionListTask = null;
+        });
+        return task.promise;
+    }
+
+    async fetchAgentSessionList({ prewarm, reset, query }) {
+        const cached = query ? [] : this.getCachedAgentSessionList();
+        if (reset && cached.length && !this.agentSessionsList.length) this.agentSessionsList = cached;
         const requestId = ++this._agentSessionListRequestId;
         this.agentSessionListLoading = true;
-        if (reset) {
-            this.agentSessionNextCursor = null;
-            this.agentSessionHasMore = false;
-        }
+        const targetCount = reset && query === (this._agentSessionListQuery || '')
+            ? Math.max(this.agentSessionPageSize, this.agentSessionsList.filter(session => session.hasHistory !== false).length)
+            : this.agentSessionPageSize;
+        let cursor = reset ? '' : (this.agentSessionNextCursor || '');
+        let hasMore = false;
+        const incoming = new Map();
         try {
-            const data = await this.agentApi.listSessions({
-                limit: this.agentSessionPageSize,
-                cursor: reset ? '' : (this.agentSessionNextCursor || ''),
-                query
-            });
-            if (requestId !== this._agentSessionListRequestId) return;
-            const incoming = Array.isArray(data.sessions) ? data.sessions : [];
-            if (reset) {
-                this.agentSessionsList = incoming;
-            } else {
-                const knownIds = new Set(this.agentSessionsList.map((session) => session.id));
-                this.agentSessionsList = [
-                    ...this.agentSessionsList,
-                    ...incoming.filter((session) => !knownIds.has(session.id))
-                ];
+            // The server caps a response at 100. Refill the entire visible range
+            // before committing, even after the user has loaded several pages.
+            do {
+                const data = await this.agentApi.listSessions({
+                    limit: targetCount - incoming.size,
+                    cursor,
+                    query
+                });
+                if (requestId !== this._agentSessionListRequestId || query !== (this.agentSessionSearch || '').trim()) return;
+                for (const session of Array.isArray(data.sessions) ? data.sessions : []) incoming.set(session.id, session);
+                const nextCursor = data.nextCursor || null;
+                hasMore = Boolean(data.hasMore && nextCursor);
+                if (hasMore && nextCursor === cursor) throw new Error('Session pagination cursor did not advance');
+                cursor = nextCursor;
+            } while (hasMore && incoming.size < targetCount);
+            // A refresh started before creation may not contain the new session yet.
+            const current = this.agentSessionsList.find(session => session.id === this.agentSessionId);
+            if (!query && current && current.hasHistory === false && !incoming.has(current.id)) {
+                incoming.set(current.id, current);
             }
-            this.agentSessionNextCursor = data.nextCursor || null;
-            this.agentSessionHasMore = Boolean(data.hasMore && this.agentSessionNextCursor);
+            if (reset) {
+                this.agentSessionsList = [...incoming.values()];
+            } else {
+                const merged = new Map(this.agentSessionsList.map(session => [session.id, session]));
+                incoming.forEach((session, id) => merged.set(id, session));
+                this.agentSessionsList = [...merged.values()];
+            }
+            this._agentSessionListQuery = query;
+            this.agentSessionNextCursor = cursor;
+            this.agentSessionHasMore = hasMore;
             if (!query) this.cacheAgentSessionList(this.agentSessionsList.slice(0, this.agentSessionPageSize));
             this.syncCanvasAgentStatus();
-            if (prewarm) {
-                this.scheduleAgentSessionPrewarm(this.agentSessionsList);
-            }
+            if (prewarm) this.scheduleAgentSessionPrewarm(this.agentSessionsList);
         } catch (error) {
-            console.warn('Failed to load agent sessions from server, using cache:', error);
-            if (reset && cached.length) this.agentSessionsList = cached;
+            if (requestId !== this._agentSessionListRequestId || query !== (this.agentSessionSearch || '').trim()) return;
+            console.warn('Failed to load agent sessions from server, keeping current list:', error);
+            // Leave both the expanded list and its cursor intact for retry.
+            if (!this.agentSessionsList.length && cached.length) this.agentSessionsList = cached;
         } finally {
-            if (requestId === this._agentSessionListRequestId) {
-                this.agentSessionListLoading = false;
-            }
+            if (requestId === this._agentSessionListRequestId) this.agentSessionListLoading = false;
         }
     }
 
     async loadMoreAgentSessions() {
         if (this.agentSessionListLoading || !this.agentSessionHasMore || !this.agentSessionNextCursor) return;
+        const loading = this.loadAgentSessions({ prewarm: false, reset: false });
         this.renderAgentSessionList();
-        await this.loadAgentSessions({ prewarm: false, reset: false });
+        await loading;
         this.renderAgentSessionList();
     }
 
@@ -12291,9 +12655,11 @@ class DemoShell {
         }));
     }
 
-    refreshAgentSessionsSoon() {
-        this.loadAgentSessions()
-            .then(() => this.renderAgentWorkbench())
+    refreshAgentSessionsSoon({ afterPending = false } = {}) {
+        // A list request started before the first run may still omit the session.
+        const pending = afterPending ? this._agentSessionListTask?.promise : null;
+        const load = pending ? pending.then(() => this.loadAgentSessions()) : this.loadAgentSessions();
+        load.then(() => this.renderAgentWorkbench())
             .catch(() => {});
     }
 
@@ -12418,9 +12784,10 @@ class DemoShell {
 
         if (this.providerCustomList) {
             if (this.agentSavedProviders.length === 0) {
+                this.providerCustomList._content = '';
                 this.providerCustomList.innerHTML = '<div class="provider-list-empty">点击上方“+”按钮连接模型。</div>';
             } else {
-                this.providerCustomList.innerHTML = this.agentSavedProviders.map(provider => `
+                const listHtml = this.agentSavedProviders.map(provider => `
                     <button class="provider-list-item ${provider.id === selected?.id ? 'is-selected' : ''} ${provider.id === active?.id ? 'is-active' : ''}"
                             data-provider-id="${this.escapeHtml(provider.id)}"
                             type="button">
@@ -12433,6 +12800,14 @@ class DemoShell {
                         ${provider.id === active?.id ? '' : `<span class="provider-list-item__switch" data-switch-provider-id="${this.escapeHtml(provider.id)}">使用</span>`}
                     </button>
                 `).join('');
+                if (this.providerCustomList._content !== listHtml) {
+                    const focusId = this.providerCustomList.contains(document.activeElement) ? document.activeElement.dataset.providerId : null;
+                    const scroll = this.providerCustomList.scrollLeft;
+                    this.providerCustomList.innerHTML = listHtml;
+                    this.providerCustomList._content = listHtml;
+                    this.providerCustomList.scrollLeft = scroll;
+                    if (focusId) [...this.providerCustomList.querySelectorAll('[data-provider-id]')].find(node => node.dataset.providerId === focusId)?.focus({ preventScroll: true });
+                }
             }
         }
     }
@@ -12521,6 +12896,9 @@ class DemoShell {
             }
         }
 
+        target.enabledModels = target.model ? [target.model] : [];
+        target.modelOptionsById = {};
+
         // Auto-fill form fields
         if (this.agentProviderNameInput) this.agentProviderNameInput.value = target.label || '';
         if (this.agentBaseUrlInput) this.agentBaseUrlInput.value = target.baseURL || '';
@@ -12553,42 +12931,67 @@ class DemoShell {
         this.agentProviderStore?.selectProvider(id);
         this.syncAgentProviderStoreState();
         this.syncAgentConfigForm();
+        const selectedTab = [...this.providerCustomList.querySelectorAll('[data-provider-id]')].find(node => node.dataset.providerId === id);
+        selectedTab?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        if (id === MAGPIE_ID) this.magpieClient?.refresh(true);
         this.renderAgentWorkbench();
         this.unifiedSettings?.markSaved('models');
     }
 
-    async activateProvider(id = this.selectedProviderId, { silent = false, confirmed = false } = {}) {
+    async activateProvider(id = this.selectedProviderId, { silent = false, confirmed = false, model, allowUnlisted = false } = {}) {
         if (this._agentReasoningSaving || this._agentModelSwitching || this.agentRunState.active) return;
-        if (!confirmed && this.unifiedSettings?.guardModels(() => this.activateProvider(id, { silent, confirmed: true }))) return;
-        if (id === MAGPIE_ID) return this.magpieClient?.choose();
+        if (!confirmed && this.unifiedSettings?.guardModels(() => this.activateProvider(id, { silent, confirmed: true, model, allowUnlisted }))) return;
+        if (id === MAGPIE_ID) {
+            const provider = this.agentProviderStore.providers.find(isMagpie);
+            const modelId = model || provider?.pinnedModelId || provider?.enabledModels?.[0] || this.magpieClient?.state.defaultModel;
+            return this.magpieClient?.choose('pinned', modelId);
+        }
         const provider = this.agentProviderStore?.providers.find(p => p.id === id);
         if (!provider) return false;
+        const candidate = structuredClone(provider);
+        if (model) {
+            if (!allowUnlisted && !this.agentProviderStore.getEnabledModels(provider).includes(model)) return false;
+            if (allowUnlisted) candidate.models = [...new Set([...(candidate.models || []), model])];
+            candidate.model = model;
+        }
+        if (getReasoningSelection(candidate).value === 'default') {
+            candidate.sdkOptions = { ...(candidate.sdkOptions || {}) };
+            delete candidate.sdkOptions.reasoningEffort;
+        }
         this._agentModelSwitching = true; this.renderModelLabel();
         try {
-            if (this.agentSessionId) {
-                const result = await this.agentApi.setProvider(this.agentSessionId, this.agentProviderStore.buildConfig(provider));
-                applyBindingView(this, result);
-                this.agentSessionProviderConfig = result.providerConfig;
+            const sessionId = this.agentSessionId;
+            if (sessionId) {
+                const result = await this.agentApi.setProvider(sessionId, this.agentProviderStore.buildConfig(candidate));
+                if (sessionId === this.agentSessionId) {
+                    applyBindingView(this, result);
+                    this.agentSessionProviderConfig = result.providerConfig;
+                }
             }
+            Object.assign(provider, candidate);
+            this.closeAgentInlineDropdowns();
             this.agentProviderStore.activateProvider(id);
+            const saved = await this.persistAgentModelPreference();
             this.newProviderDraft = null; this.editProviderDraft = null;
             this.unifiedSettings?.userTouched.delete('models'); this.clearAgentStatusResults();
             this.syncAgentProviderStoreState(); this.agentConfig = this.buildAgentConfigFromActiveProvider();
             this.syncAgentConfigForm(); this.renderAgentWorkbench(); this.unifiedSettings?.markSaved('models');
-            if (!silent) this.showToast(`当前供应商已切换为 ${provider.label}`);
+            if (!silent && saved) this.showToast(`已切换为 ${provider.model}`);
             return true;
         } catch (error) { this.showToast(error.message || '模型切换失败，保留原选择。', true); return false; }
-        finally { this._agentModelSwitching = false; this.renderModelLabel(); }
+        finally { this._agentModelSwitching = false; this.renderModelLabel(); this.renderAgentReasoning(); }
     }
 
     async saveActiveProvider() {
-        if (isMagpie(this.getSelectedProvider())) return false;
+        if (isMagpie(this.getSelectedProvider())) return this.magpieClient?.saveModels();
         if (this._agentProviderSaving || !this.agentProviderPersistenceReady) return false;
         const selected = this.getSelectedProvider();
-        if (!selected) return false;
+        if (!selected || this.unifiedSettings?.connections.validate() === false || this.providerModelLibrary?.validateOptions() === false) return false;
         const sdkOptions = this.parseAgentSdkOptions({ showError: true });
         if (!sdkOptions) return false;
         const creatingProvider = Boolean(this.newProviderDraft);
+        const customId = creatingProvider && this.unifiedSettings?.connections.mode === 'custom'
+            ? this.unifiedSettings.connections.providerId.value.trim() : '';
         const previousProviderState = structuredClone(this.agentProviderStore?.exportState());
         const previousEditDraft = this.editProviderDraft ? structuredClone(this.editProviderDraft) : null;
         const previousDraft = this.newProviderDraft ? structuredClone(this.newProviderDraft) : null;
@@ -12596,10 +12999,12 @@ class DemoShell {
         const fields = {
             presetId: selected.presetId || null,
             models: [...(selected.models || [])],
+            enabledModels: this.agentProviderStore.getEnabledModels(selected),
             endpointCandidates: [...(selected.endpointCandidates || [])],
-            label: this.agentProviderNameInput?.value.trim() || selected.label || '自定义供应商',
+            modelOptionsById: structuredClone(selected.modelOptionsById || {}),
+            label: this.agentProviderNameInput?.value.trim() || customId || selected.label || '自定义供应商',
             apiType: this.agentApiTypeInput?.value || selected.apiType || 'anthropic-messages',
-            model: this.getAgentModelFormValue() || selected.model || '',
+            model: this.getAgentModelFormValue(),
             baseURL: this.agentBaseUrlInput?.value.trim() || selected.baseURL || '',
             apiKey: this.agentApiKeyInput?.value.trim() || selected.apiKey || '',
             sdkOptions
@@ -12610,7 +13015,7 @@ class DemoShell {
             const presetId = presetVal !== '__custom__' ? (presetVal || null) : null;
             const preset = presetId ? this.getAgentPreset(presetId) : null;
             const newProvider = {
-                id: this.agentProviderStore?.createProviderInstanceId(),
+                id: customId || this.agentProviderStore?.createProviderInstanceId(),
                 label: fields.label,
                 presetId: presetId || null,
                 apiType: fields.apiType,
@@ -12619,6 +13024,8 @@ class DemoShell {
                 apiKey: fields.apiKey,
                 sdkOptions: { ...fields.sdkOptions },
                 models: [...fields.models],
+                enabledModels: [...fields.enabledModels],
+                modelOptionsById: fields.modelOptionsById,
                 endpointCandidates: [...(preset?.endpointCandidates || (fields.baseURL ? [fields.baseURL] : []))],
                 createdAt: Date.now(),
                 updatedAt: Date.now()
@@ -12640,13 +13047,18 @@ class DemoShell {
         }
 
         this._agentProviderSaving = true;
+        this.renderAgentControls();
         if (this.agentSaveProviderBtn) this.agentSaveProviderBtn.disabled = true;
         try {
             window.clearTimeout(this._agentProviderPersistTimer);
             this._agentProviderPersistTimer = null;
             await this.persistAgentProviderConfig();
             this.unifiedSettings?.markSaved('models', true);
-            this.showToast(creatingProvider ? '已成功创建并保存供应商' : '供应商配置已保存');
+            if (this.unifiedSettings?.connections.editing) {
+                this.unifiedSettings.connections.editingId = this.selectedProviderId;
+                this.unifiedSettings.connections.showOverview(true);
+            }
+            this.showToast(creatingProvider ? '已添加服务商' : '供应商配置已保存');
             return true;
         } catch (error) {
             this.newProviderDraft = previousDraft;
@@ -12654,6 +13066,7 @@ class DemoShell {
             this.agentProviderStore?.replaceState(previousProviderState);
             this.syncAgentProviderStoreState();
             this.agentConfig = this.buildAgentConfigFromActiveProvider();
+            if (creatingProvider) this.syncAgentConfigForm();
             window.clearTimeout(this._agentProviderPersistTimer);
             this._agentProviderPersistTimer = null;
             console.error('Failed to save provider config:', error);
@@ -12662,6 +13075,7 @@ class DemoShell {
             return false;
         } finally {
             this._agentProviderSaving = false;
+            this.renderAgentControls();
             if (this.agentSaveProviderBtn) this.agentSaveProviderBtn.disabled = false;
         }
     }
@@ -12723,13 +13137,11 @@ class DemoShell {
         if (context?.globalContext || context?.pageId === '__global__') {
             return '工作区会话';
         }
-        const canvas = this.canvasSelection;
-        const selected = this.agentRunState?.active && this._canvasRunScope?.projectId === context.projectId && this._canvasRunScope?.pageId === context.pageId && this._canvasRunScope?.version === context.version ? this._canvasRunScope.canvasSelection : canvas?.projectId === context.projectId && canvas?.pageId === context.pageId && canvas?.version === context.version ? canvas.selected : [];
-        const canvasLabel = selected?.length ? ` · 已选 ${selected.length} 个对象：${selected.map(n => n.name).join('、').slice(0, 80)}` : '';
-        return `${context.pageId} / ${context.version}${canvasLabel}${deletion.blocked ? ' · 已删除' : ''}`;
+        return `${context.pageId} / ${context.version}${deletion.blocked ? ' · 已删除' : ''}`;
     }
 
     updateAgentContextLabel() {
+        this.renderAgentCanvasContext();
         if (this.agentStatusContext && !this.newPageStyleDropdownOpen) {
             this.renderAgentStatusContextControl();
         }
@@ -12739,48 +13151,36 @@ class DemoShell {
         if (!this.agentStatusContext) return;
         if (this.isNewPageStylePickerActive()) {
             this.agentStatusContext.hidden = false;
-            const selectedDevice = this.normalizeNewPageMode(this.newPageTargetDevice);
             const selected = this.getNewPageSelectedPickerOption();
-            const pickerLabel = selectedDevice === 'web' ? '前端框架' : '风格';
             this.agentStatusContext.classList.add('is-clickable', 'is-style-picker');
             this.agentStatusContext.classList.remove('has-clear');
-            this.agentStatusContext.title = selected ? `选择页面呈现方式和${pickerLabel}` : '选择页面呈现方式';
-            // Mount once: replacing a native select on the one-second status
-            // tick dismisses its popup and drops keyboard focus before selection.
-            let modeSelect = this.agentStatusContext.querySelector('[data-new-page-mode]');
-            if (!modeSelect) {
+            this.agentStatusContext.title = '统一无限画布 · 可选设计模板';
+            // Keep the trigger mounted across status ticks, preserving focus.
+            if (!this.agentStatusContext.querySelector('[data-new-page-presentation-options]')) {
                 this.agentStatusContext.innerHTML = `
                     <span class="new-page-config-control">
-                        <select class="new-page-mode-select" data-new-page-mode aria-label="页面呈现方式" title="选择页面呈现方式">
-                            ${['auto', 'mobile', 'web', 'canvas', 'infinite-canvas'].map(mode => `<option value="${mode}">${this.getPageDeviceLabel(mode)}</option>`).join('')}
-                        </select>
+                        <span class="new-page-mode-label" title="所有新页面均使用无限画布">无限画布</span>
                         <span class="new-page-presentation-options" data-new-page-presentation-options></span>
                     </span>
                 `;
-                modeSelect = this.agentStatusContext.querySelector('[data-new-page-mode]');
-            }
-            if (modeSelect.dataset.renderedMode !== selectedDevice) {
-                modeSelect.value = selectedDevice;
-                modeSelect.dataset.renderedMode = selectedDevice;
             }
             const optionsHost = this.agentStatusContext.querySelector('[data-new-page-presentation-options]');
-            const optionsKey = JSON.stringify([selectedDevice, selected?.id, selected?.name]);
+            const optionsKey = JSON.stringify([selected?.kind, selected?.id, selected?.name]);
             if (optionsHost.dataset.renderKey !== optionsKey) {
-                optionsHost.innerHTML = selected ? `
+                optionsHost.innerHTML = `
                     <span class="new-page-style-control" data-new-page-style-root="1">
-                        <button type="button" class="new-page-style-control__trigger" data-new-page-style-toggle="1" aria-label="选择${pickerLabel}" aria-haspopup="listbox" aria-expanded="false">
+                        <button type="button" class="new-page-style-control__trigger" data-new-page-style-toggle="1" aria-label="选择设计模板" aria-haspopup="listbox" aria-expanded="false">
                             <span class="new-page-style-control__text">
-                                <strong>${this.escapeHtml(selected.name || (selectedDevice === 'web' ? 'Ant Design' : '默认风格'))}</strong>
+                                <strong>模板：${this.escapeHtml(selected?.name || '智能选择')}</strong>
                             </span>
                             <svg class="new-page-style-control__chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
                         </button>
                     </span>
-                ` : selectedDevice === 'infinite-canvas' ? `
                     <button type="button" class="new-page-blank-canvas" data-new-page-blank-canvas="1" title="跳过 Agent，直接创建空白画布">
                         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>
                         空白画布
                     </button>
-                ` : `<span class="new-page-mode-hint">${selectedDevice === 'auto' ? '按需求选择呈现方式' : '按内容自由组织'}</span>`;
+                `;
                 optionsHost.dataset.renderKey = optionsKey;
             }
             optionsHost.querySelector('[data-new-page-style-toggle]')?.setAttribute('aria-expanded', String(this.newPageStyleDropdownOpen));
@@ -12877,11 +13277,12 @@ class DemoShell {
         };
     }
 
-    addOptimisticAgentRun(kind, payload = {}) {
+    addOptimisticAgentRun(kind, payload = {}, runContext = null) {
         const runId = `optimistic-${Date.now()}-${Math.random().toString(16).slice(2)}`;
         const createdAt = new Date().toISOString();
         const descriptor = this.createOptimisticAgentDescriptor(kind, payload);
-        const context = this.isAgentGlobalRun(kind, payload) ? this.getAgentGlobalContext() : this.getAgentContext();
+        const context = JSON.parse(JSON.stringify(runContext || descriptor.context));
+        descriptor.context = context;
         this.upsertAgentTimelineEvent({
             id: `${runId}:run-started`,
             type: 'run_started',
@@ -13016,16 +13417,16 @@ class DemoShell {
 
     isAgentGlobalRun(kind = '', payload = {}) {
         if (payload.globalContext || payload.sessionScope === 'global') return true;
-        if (kind === 'skill') return Boolean(this.getAgentSkill(payload.skillId)?.globalContext);
+        if (kind === 'skill') return this.agentSessionScope === 'global' || Boolean(this.getAgentSkill(payload.skillId)?.globalContext);
         if (kind === 'command') {
             const command = this.getAgentCommand(payload.commandId);
             return Boolean(command?.skillId && this.getAgentSkill(command.skillId)?.globalContext);
         }
-        return this.agentSessionScope === 'global';
+        return this.agentSessionId ? this.agentSessionScope === 'global' : this.currentTopView !== 'page';
     }
 
     getAgentStorageKey(key) {
-        return /provider|api-key|panel-width/.test(key) ? `readify:agent:${key}` : workspaceStorageKey(`readify:agent:${key}`);
+        return /provider|api-key|panel-width|theme-config/.test(key) ? `readify:agent:${key}` : workspaceStorageKey(`readify:agent:${key}`);
     }
 
     readAgentStorage(key, fallback) {
@@ -13163,32 +13564,44 @@ class DemoShell {
     }
 
     agentHistoryStoragePrefix() {
-        return this.getAgentStorageKey('session-history:');
+        return 'readify:agent:session-history:';
     }
 
-    pruneAgentSessionHistoryCache({ maxBytes = 2 * 1024 * 1024 } = {}) {
+    pruneAgentSessionHistoryCache({ maxBytes = 2 * 1024 * 1024, replacingKey = '', reserveBytes = 0 } = {}) {
         try {
             const prefix = this.agentHistoryStoragePrefix();
-            const currentKey = this.agentSessionId ? `${prefix}${this.agentSessionId}` : '';
+            const protectedKeys = new Set();
+            if (this.agentSessionId) protectedKeys.add(this.getAgentStorageKey(`session-history:${this.agentSessionId}`));
             const entries = [];
             for (let index = 0; index < window.localStorage.length; index++) {
                 const key = window.localStorage.key(index);
-                if (!key?.startsWith(prefix) || key === currentKey) continue;
+                if (/^readify:agent:session-id(?::|$)/.test(key || '')) {
+                    try {
+                        const id = JSON.parse(window.localStorage.getItem(key));
+                        if (typeof id === 'string' && id) protectedKeys.add(`${prefix}${id}${key.slice('readify:agent:session-id'.length)}`);
+                    } catch {}
+                }
+                if (!key?.startsWith(prefix) || key === replacingKey) continue;
                 const raw = window.localStorage.getItem(key) || '';
                 let savedAt = 0;
-                try { savedAt = Number(JSON.parse(raw)?.savedAt) || 0; } catch {}
-                entries.push({ key, raw, savedAt });
+                try {
+                    const data = JSON.parse(raw);
+                    savedAt = Number(data?.savedAt) || Date.parse(data?.updatedAt || data?.createdAt || '') || 0;
+                } catch {}
+                entries.push({ key, bytes: 2 * (key.length + raw.length), savedAt });
             }
-            let totalBytes = entries.reduce((sum, entry) => sum + entry.raw.length, 0)
-                + (currentKey ? (window.localStorage.getItem(currentKey) || '').length : 0);
+            let totalBytes = reserveBytes + entries.reduce((sum, entry) => sum + entry.bytes, 0);
             entries.sort((left, right) => left.savedAt - right.savedAt);
             for (const entry of entries) {
                 if (totalBytes <= maxBytes) break;
+                if (protectedKeys.has(entry.key)) continue;
                 window.localStorage.removeItem(entry.key);
-                totalBytes -= entry.raw.length;
+                totalBytes -= entry.bytes;
             }
+            return totalBytes <= maxBytes;
         } catch (error) {
             console.warn('Failed to prune Agent history cache:', error);
+            return false;
         }
     }
 
@@ -13197,16 +13610,29 @@ class DemoShell {
     }
 
     cacheAgentSessionHistory(sessionId, data) {
-        this.pruneAgentSessionHistoryCache({ maxBytes: 1.75 * 1024 * 1024 });
-        const key = this.getAgentStorageKey(`session-history:${sessionId}`);
-        const serialized = JSON.stringify({ ...data, savedAt: Date.now() });
         try {
-            window.localStorage.setItem(key, serialized);
+            const key = this.getAgentStorageKey(`session-history:${sessionId}`);
+            const serialized = JSON.stringify({ ...data, savedAt: Date.now() });
+            const bytes = 2 * (key.length + serialized.length);
+            const budget = 2 * 1024 * 1024;
+            // Large histories remain on the server and in the active timeline.
+            if (bytes > budget) return false;
+            if (!this.pruneAgentSessionHistoryCache({ replacingKey: key, reserveBytes: bytes })) return false;
+            try {
+                window.localStorage.setItem(key, serialized);
+                return true;
+            } catch {
+                if (this.pruneAgentSessionHistoryCache({ maxBytes: bytes, replacingKey: key, reserveBytes: bytes })) {
+                    try {
+                        window.localStorage.setItem(key, serialized);
+                        return true;
+                    } catch {}
+                }
+            }
+            return false;
         } catch (error) {
             console.warn('Failed to cache session history:', error);
-            try { window.localStorage.removeItem(key); } catch {}
-            this.pruneAgentSessionHistoryCache({ maxBytes: 1.5 * 1024 * 1024 });
-            try { window.localStorage.setItem(key, serialized); } catch {}
+            return false;
         }
     }
 
@@ -13301,15 +13727,16 @@ class DemoShell {
             provider === this.newProviderDraft || provider.id === this.selectedProviderId
         );
         const sdkOptions = useFormValues ? this.parseAgentSdkOptions({ showError: false }) : null;
+        const model = useFormValues ? this.getAgentModelFormValue() : provider.model || '';
         return {
             provider: provider.presetId || provider.id,
             providerId: provider.id,
             apiType: (useFormValues ? this.agentApiTypeInput?.value : '') || provider.apiType || 'anthropic-messages',
-            model: useFormValues ? (this.getAgentModelFormValue() || '') : (provider.model || ''),
+            model,
             baseURL: useFormValues ? (this.agentBaseUrlInput?.value.trim() || '') : (provider.baseURL || ''),
-            apiKey: useFormValues ? (this.agentApiKeyInput?.value.trim() || '') : (provider.apiKey || ''),
+            apiKey: (useFormValues ? this.agentApiKeyInput?.value.trim() : '') || provider.apiKey || '',
             sdkOptions: (useFormValues ? sdkOptions : null) || provider.sdkOptions || {},
-            modelCapabilities: provider.modelCapabilities || {},
+            modelCapabilities: { ...provider.modelCapabilities, ...ownModelOptions(provider.modelOptionsById, model) },
             endpointCandidates: this.getMergedAgentEndpointCandidates(provider)
         };
     }
@@ -13324,53 +13751,59 @@ class DemoShell {
 
     renderAgentModelPicker(selected) {
         if (!this.agentModelInput) return;
-        const models = this.agentProviderStore?.getModelOptions(selected) || [];
-        const currentModel = String(selected?.model || '').trim();
-        const options = Array.from(new Set(models.map(String).map((model) => model.trim()).filter(Boolean)));
-        const hasCurrent = currentModel && options.includes(currentModel);
-        const selectValue = currentModel && hasCurrent ? currentModel : (currentModel ? '__custom__' : '');
-
-        this.agentModelInput.innerHTML = [
-            `<option value="" ${selectValue ? '' : 'selected'} disabled>选择模型</option>`,
-            ...options.map((model) => (
-                `<option value="${this.escapeHtml(model)}" ${model === selectValue ? 'selected' : ''}>${this.escapeHtml(model)}</option>`
-            )),
-            `<option value="__custom__" ${selectValue === '__custom__' ? 'selected' : ''}>手动输入模型 ID...</option>`
-        ].join('');
-
-        this.agentModelInput.value = selectValue;
-        if (this.agentCustomModelInput) {
-            const isCustom = selectValue === '__custom__';
-            this.agentCustomModelInput.hidden = !isCustom;
-            this.agentCustomModelInput.value = isCustom ? currentModel : '';
-        }
-        if (this.agentModelOptions) {
-            this.agentModelOptions.textContent = options.length
-                ? `${options.length} 个可选模型`
-                : '还没有模型列表，可点击“拉取模型”或手动输入。';
-        }
-    }
-
-    handleAgentModelSelectionChange() {
-        if (this.agentModelInput?.value === '__custom__') {
-            if (this.agentCustomModelInput) {
-                this.agentCustomModelInput.hidden = false;
-                this.agentCustomModelInput.focus();
+        const options = this.agentProviderStore.getModelOptions(selected);
+        const enabled = this.agentProviderStore.getEnabledModels(selected);
+        this.agentModelInput.innerHTML = `<option value="${this.escapeHtml(selected?.model || '')}">${this.escapeHtml(selected?.model || '')}</option>`;
+        this.agentModelInput.value = selected?.model || '';
+        const host = document.getElementById('agentModelLibrary');
+        if (!this.providerModelLibrary) this.providerModelLibrary = new ModelLibrary(host, {
+            escape: value => this.escapeHtml(value), allowCustom: true,
+            onFetch: () => this.fetchAgentModels(),
+            onOptionsChange: (id, options) => {
+                const provider = this.getSelectedProvider();
+                if (!provider) return;
+                provider.modelOptionsById = { ...provider.modelOptionsById, [id]: options };
+                if (!Object.keys(options).length) delete provider.modelOptionsById[id];
+                this.renderAgentModelPicker(provider);
+                this.unifiedSettings?.userTouched.add('models');
+                this.unifiedSettings?.refreshDirty();
+            },
+            onRestoreDefaults: () => {
+                const provider = this.getSelectedProvider();
+                const preset = this.getAgentPreset(provider?.presetId);
+                if (!preset || !provider) return;
+                provider.models = [...(preset.models || [])];
+                provider.enabledModels = preset.defaultModel ? [preset.defaultModel] : [];
+                provider.model = preset.defaultModel || '';
+                provider.modelOptionsById = {};
+                this.renderAgentModelPicker(provider);
+                this.unifiedSettings?.userTouched.add('models');
+                this.unifiedSettings?.refreshDirty();
+            },
+            onChange: (ids, catalog) => {
+                const provider = this.getSelectedProvider();
+                if (!provider) return;
+                provider.enabledModels = ids;
+                provider.models = catalog.map(model => model.id);
+                if (!ids.includes(provider.model)) provider.model = ids[0] || '';
+                this.agentModelInput.innerHTML = `<option value="${this.escapeHtml(provider.model)}">${this.escapeHtml(provider.model)}</option>`;
+                this.handleAgentConfigInput();
+                this.renderAgentModelPicker(provider);
+                this.unifiedSettings?.userTouched.add('models');
+                this.unifiedSettings?.refreshDirty();
             }
-            this.updateAgentConfigHint('输入模型 ID 后会自动保存。');
-            return;
-        }
-        if (this.agentCustomModelInput) {
-            this.agentCustomModelInput.hidden = true;
-            this.agentCustomModelInput.value = '';
-        }
-        this.handleAgentConfigInput();
+        });
+        this.providerModelLibrary.update({ key: selected?.id,
+            catalog: options.map(id => ({ id, name: ownModelOptions(selected?.modelOptionsById, id).name || id })), selected: enabled,
+            optionsById: selected?.modelOptionsById, canRestore: !!selected?.presetId,
+            disabled: this.agentRunState.active || this.agentTestingConnection });
     }
 
     syncAgentConfigForm() {
         if (this.unifiedSettings && !this.unifiedSettings.userTouched.has('models') && !this.newProviderDraft) this.editProviderDraft = structuredClone(this.agentProviderStore?.getSelectedProvider() || null);
         this.renderProviderList();
         const selected = this.getSelectedProvider();
+        this.providerFormContent?.classList.toggle('is-creating', Boolean(this.newProviderDraft));
         if (this.magpieClient?.renderDetails()) return;
         if (this.providerFormContent) this.providerFormContent.hidden = !selected;
         if (this.providerFormEmpty) this.providerFormEmpty.hidden = Boolean(selected);
@@ -13430,10 +13863,32 @@ class DemoShell {
         }
 
         if (this.agentProviderNameInput) this.agentProviderNameInput.value = selected.label || '';
-        if (this.agentApiTypeInput) this.agentApiTypeInput.value = selected.apiType || this.getAgentPreset(selected.presetId)?.apiType || 'anthropic-messages';
+        if (this.agentApiTypeInput) {
+            const protocol = selected.apiType || this.getAgentPreset(selected.presetId)?.apiType || 'anthropic-messages';
+            const input = this.agentApiTypeInput;
+            if (input instanceof HTMLSelectElement) {
+                input.querySelector('[data-legacy-protocol]')?.remove();
+                if (![...input.options].some(option => option.value === protocol)) {
+                    const option = new Option(protocol, protocol);
+                    option.dataset.legacyProtocol = '';
+                    input.add(option);
+                }
+            }
+            input.value = protocol;
+        }
+        document.getElementById('providerEditorName').textContent = selected.label || '新服务商';
+        document.getElementById('providerEditorType').textContent = this.newProviderDraft ? '连接模型服务' : 'API 连接';
+        const connection = document.getElementById('providerConnectionSettings');
+        if (connection.dataset.providerId !== selected.id) {
+            connection.dataset.providerId = selected.id;
+            connection.open = Boolean(this.newProviderDraft || !selected.apiKey || !selected.baseURL);
+        }
+        let hostname = '';
+        try { hostname = new URL(selected.baseURL).host; } catch {}
+        document.getElementById('providerConnectionSummary').textContent = hostname;
         this.renderAgentModelPicker(selected);
         if (this.agentBaseUrlInput) this.agentBaseUrlInput.value = selected.baseURL || '';
-        if (this.agentApiKeyInput) this.agentApiKeyInput.value = selected.apiKey || '';
+        if (this.agentApiKeyInput) this.agentApiKeyInput.value = this.unifiedSettings?.connections.formKey(selected) ?? selected.apiKey ?? '';
         if (this.agentSdkOptionsInput) this.agentSdkOptionsInput.value = this.stringifyAgentSdkOptions(selected.sdkOptions || {});
         this.parseAgentSdkOptions({ showError: false });
         if (this.agentEndpointOptions) {
@@ -13479,10 +13934,12 @@ class DemoShell {
         const updatedFields = {
             label: this.agentProviderNameInput?.value.trim() || '未命名供应商',
             apiType: this.agentApiTypeInput?.value || selected.apiType || 'anthropic-messages',
-            model: this.getAgentModelFormValue() || selected.model || '',
+            model: this.getAgentModelFormValue(),
             baseURL: this.agentBaseUrlInput?.value.trim() || '',
-            apiKey: this.agentApiKeyInput?.value.trim() || '',
-            sdkOptions: sdkOptions || selected.sdkOptions || {}
+            apiKey: this.agentApiKeyInput?.value.trim() || (!this.newProviderDraft && this.unifiedSettings
+                ? this.agentProviderStore?.providers.find(provider => provider.id === selected.id)?.apiKey || '' : ''),
+            sdkOptions: sdkOptions || selected.sdkOptions || {},
+            enabledModels: this.agentProviderStore.getEnabledModels(selected)
         };
 
         if (this.newProviderDraft) {
@@ -13648,13 +14105,30 @@ class DemoShell {
         }, 250);
     }
 
+    async persistAgentModelPreference() {
+        this.persistProviders();
+        try {
+            if (await this.persistAgentProviderConfig()) return true;
+        } catch (error) {
+            console.warn('Failed to persist model preference:', error);
+        }
+        this.showToast('模型已切换。新会话的默认模型保存失败，请重新选择一次。', true);
+        return false;
+    }
+
     async persistAgentProviderConfig() {
         if (!this.agentProviderPersistenceReady) return false;
-        const response = await fetch('/api/agent-provider-config', {
+        window.clearTimeout(this._agentProviderPersistTimer);
+        this._agentProviderPersistTimer = null;
+        const body = JSON.stringify(this.agentProviderStore?.exportState() || {});
+        const previous = this._agentProviderPersistRequest || Promise.resolve();
+        const request = previous.catch(() => {}).then(() => fetch('/api/agent-provider-config', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(this.agentProviderStore?.exportState() || {})
-        });
+            body
+        }));
+        this._agentProviderPersistRequest = request;
+        const response = await request;
         if (!response.ok) {
             throw new Error(await response.text() || `Provider config save failed: ${response.status}`);
         }
@@ -13662,19 +14136,17 @@ class DemoShell {
     }
 
     async handleNewAgentSessionClick() {
-        if (this._agentCreatingSession) return;
-        this._agentCreatingSession = true;
+        return this.startNewAgentSessionFlow();
+    }
+
+    async openFreshAgentWorkbench(title) {
         try {
-            const sessionScope = this.currentTopView === 'page' ? 'page' : 'global';
-            const reusableSessionId = this.findReusableAgentSessionId({ sessionScope, context: sessionScope === 'page' ? this.getAgentContext() : null });
-            if (reusableSessionId) {
-                await this.switchAgentSession(reusableSessionId);
-            } else {
-                await this.createAgentSession({ switchTo: true, sessionScope });
-            }
-            this.renderAgentWorkbench();
-        } finally {
-            this._agentCreatingSession = false;
+            const id = await this.createAgentSession({ title, sessionScope: 'global', awaitRefresh: true });
+            this.openAgentWorkbench();
+            return id;
+        } catch (error) {
+            this.showToast(`打开 Prota 失败：${error.message}`, true);
+            return null;
         }
     }
 
@@ -13710,97 +14182,86 @@ class DemoShell {
         }
     }
 
+    async getLatestAgentSession() {
+        // The gateway orders all non-archived sessions by activity time.
+        const { sessions } = await this.agentApi.listSessions({ limit: 1, includeDrafts: true });
+        return sessions?.[0] || null;
+    }
+
     async toggleAgentWorkbenchFromEntry() {
         if (this.agentWorkbenchOpen) {
             this.closeAgentWorkbench();
             return;
         }
-        const rememberedSessionId = this.readAgentStorage('session-id', null);
-        this.openAgentWorkbench();
-        await this.ensureEntryAgentSession(rememberedSessionId);
-    }
-
-    // 由左侧 Prota 入口唤起时决定会话作用域：
-    // - 处于某个页面（page 视图）内 → 关联当前页面（page 作用域）
-    // - 处于项目外层（项目/Skill/模板 首页）→ 不关联任何页面（global 作用域）
-    async ensureEntryAgentSession(rememberedSessionId = null) {
         if (this._agentEntrySessionResolving) return;
         this._agentEntrySessionResolving = true;
+        const view = this.currentTopView;
+        const outsideProject = view !== 'page';
+        const projectId = outsideProject ? null : this.activeProjectId;
+        const matchesEnvironment = session => {
+            if (!session?.id || session.archived) return false;
+            const globalScope = session.sessionScope === 'global' || session.pageId === '__global__';
+            if (outsideProject) return globalScope && session.createdOutsideProject === true;
+            return !globalScope && Boolean(projectId) && session.projectId === projectId;
+        };
         try {
-            await this.loadAgentSessions({ prewarm: false });
+            let usingCache = false;
+            const latest = await this.getLatestAgentSession().catch(error => {
+                const cached = this.getCachedAgentSessionList().find(session => !session.archived);
+                if (!matchesEnvironment(cached)) throw error;
+                usingCache = true;
+                return cached;
+            });
+            if (view !== this.currentTopView || (projectId && projectId !== this.activeProjectId) || this.agentWorkbenchOpen) return;
 
-            if (this.currentTopView !== 'page') {
-                // 项目外层：使用全局会话，不绑定页面
-                const reusableSessionId = this.findReusableAgentSessionId({ sessionScope: 'global' });
-                if (reusableSessionId) {
-                    await this.switchAgentSession(reusableSessionId, { skipListReload: true, forceRefresh: true, awaitRefresh: true });
-                } else {
-                    await this.createAgentSession({ switchTo: true, title: 'Prota', sessionScope: 'global' });
-                }
-                await this.applyAgentGlobalContext();
+            if (matchesEnvironment(latest)) {
+                await this.switchAgentSession(latest.id, { awaitRefresh: true, skipListReload: usingCache, sessionRecord: latest });
             } else {
-                // 页面内：关联当前页面
-                const currentContext = this.getAgentContext();
-                const rememberedSession = await this.getRememberedAgentSessionRecord(rememberedSessionId);
-                if (rememberedSession && this.doesAgentSessionMatchContext(rememberedSession, currentContext)) {
-                    await this.switchAgentSession(rememberedSession.id, { skipListReload: true, forceRefresh: true, awaitRefresh: true });
-                } else {
-                    await this.createAgentSession({ switchTo: true, title: '新会话', sessionScope: 'page' });
-                }
+                const sessionScope = projectId && this.getPageRecord() ? 'page' : 'global';
+                await this.createAgentSession({ title: '新会话', sessionScope, awaitRefresh: true });
             }
-
-            this.agentActiveSkill = null;
-            this.renderAgentWorkbench();
-            this.agentInput?.focus();
+            this.openAgentWorkbench();
+            if (usingCache) this.showToast('暂时无法刷新最近会话，已打开本地会话。', true);
         } catch (error) {
-            console.warn('Failed to resolve entry agent session:', error);
-            this.showToast(`打开 Prota 失败: ${error instanceof Error ? error.message : String(error)}`, true);
+            this.showToast(`打开 Prota 失败：${error.message}`, true);
         } finally {
             this._agentEntrySessionResolving = false;
         }
     }
 
-    async getRememberedAgentSessionRecord(rememberedSessionId = null) {
-        rememberedSessionId = rememberedSessionId || this.readAgentStorage('session-id', null);
-        if (!rememberedSessionId) return null;
-
-        const listSession = (this.agentSessionsList || []).find((session) => (
-            session?.id === rememberedSessionId && !session.archived
-        ));
-        if (listSession) return listSession;
-
-        const cached = this.getCachedAgentSessionHistory(rememberedSessionId);
-        if (cached) return this.createAgentSessionRecordFromHistory(cached, rememberedSessionId);
-
+    async openPageAgentWorkbench({ context = this.getAgentContext(), runningSession = null } = {}) {
         try {
-            const history = await this.agentApi.getSessionHistory(rememberedSessionId);
-            this.cacheAgentSessionHistory(rememberedSessionId, history);
-            return this.createAgentSessionRecordFromHistory(history, rememberedSessionId);
+            const view = this.currentTopView;
+            const current = { ...this.agentSessionContext, id: this.agentSessionId, sessionScope: this.agentSessionScope };
+            const matches = session => this.doesAgentSessionMatchContext(session, context);
+            const session = runningSession || (this.agentWorkbenchOpen && matches(current)
+                ? current
+                : await this.getLatestAgentSession());
+
+            const visible = this.getAgentContext();
+            if (view !== this.currentTopView || visible.projectId !== context.projectId
+                || visible.pageId !== context.pageId || visible.version !== context.version) return null;
+            let id;
+            if (matches(session)) {
+                id = session.id;
+                if (id !== this.agentSessionId || this.agentTimelineLoading || !matches(current)) {
+                    await this.switchAgentSession(id, { awaitRefresh: true, sessionRecord: session });
+                }
+            } else {
+                id = await this.createAgentSession({ sessionScope: 'page', context, awaitRefresh: true });
+            }
+            if (id !== this.agentSessionId) return null;
+            this.openAgentWorkbench();
+            return id;
         } catch (error) {
-            console.warn('Failed to load remembered agent session:', error);
+            this.showToast(`打开 Prota 失败：${error.message}`, true);
             return null;
         }
     }
 
-    createAgentSessionRecordFromHistory(history = {}, fallbackSessionId = '') {
-        const context = history.context || {};
-        const sessionScope = history.sessionScope || (context.globalContext || context.pageId === '__global__' ? 'global' : 'page');
-        const resolved = sessionScope === 'global'
-            ? null
-            : this.resolvePageProject(context.pageId, context.version, context.projectId);
-        return {
-            id: history.sessionId || fallbackSessionId,
-            sessionScope,
-            projectId: resolved?.project?.id || context.projectId || this.activeProjectId || 'readify',
-            pageId: resolved?.page?.id || context.pageId,
-            version: context.version,
-            archived: false
-        };
-    }
-
     doesAgentSessionMatchContext(session = {}, context = {}) {
         if (!session?.id || session.archived) return false;
-        if ((session.sessionScope || 'page') === 'global' || session.pageId === '__global__') return false;
+        if (session.sessionScope === 'global' || session.globalContext || session.pageId === '__global__') return false;
         if (session.pageId !== context.pageId || session.version !== context.version) return false;
         const sessionProjectId = this.resolvePageProject(session.pageId, session.version, session.projectId)?.project?.id
             || session.projectId
@@ -14080,10 +14541,6 @@ class DemoShell {
     }
 
     setAgentPrdContext(type, name, content) {
-        if (this.agentRunState?.active) {
-            this.showToast('Prota 正在执行任务，结束后再添加 PRD 上下文。', true);
-            return;
-        }
         this.agentPrdContext = { type, name, content };
         this.renderAgentPrdContext();
         this.renderAgentControls();
@@ -14103,6 +14560,63 @@ class DemoShell {
         } else {
             return `> **[PRD 选中文本上下文]**\n> ${content.split('\n').join('\n> ')}`;
         }
+    }
+
+    getAgentCanvasContextKey(context = this.agentSessionContext || this.getAgentContext()) {
+        return JSON.stringify([this.agentSessionId || 'draft', context.projectId, context.pageId, context.version]);
+    }
+
+    setAgentCanvasContextSelection(context, selected) {
+        this.agentCanvasContexts ||= new Map();
+        this.agentCanvasContexts.set(this.getAgentCanvasContextKey(context), structuredClone(selected));
+    }
+
+    getAgentCanvasContextSelection() {
+        const context = this.agentSessionContext || this.getAgentContext();
+        if (context?.globalContext || context?.pageId === '__global__' || this.isNewPageStylePickerActive()) return [];
+        const matches = scope => scope?.projectId === context.projectId && scope?.pageId === context.pageId && scope?.version === context.version;
+        if (this.agentRunState?.active) {
+            const scope = this._canvasRunScope || this.agentRunState.descriptor?.context;
+            return matches(scope) ? scope.canvasSelection || [] : [];
+        }
+        return this.agentCanvasContexts?.get(this.getAgentCanvasContextKey(context)) ?? context.canvasSelection ?? [];
+    }
+
+    getAgentCanvasContextSummary(selected = []) {
+        if (!selected.length) return null;
+        const text = selected.length === 1 ? selected[0].textSelection?.text : '';
+        return {
+            label: text ? String(text).replace(/\s+/g, ' ').trim() : selected.map(node => node.name || node.id || '未命名对象').join('、'),
+            typeLabel: text ? '选中文本' : `${selected.length} 个对象`
+        };
+    }
+
+    renderAgentCanvasContext() {
+        const bar = this.agentCanvasContextBar;
+        if (!bar) return;
+        const selected = this.getAgentCanvasContextSelection();
+        bar.hidden = !selected.length;
+        const html = selected.map(node => this.renderAgentCanvasContextCard({
+            ...this.getAgentCanvasContextSummary([node]),
+            typeLabel: node.textSelection ? '选中文本' : '',
+            removeId: this.agentRunState?.active ? null : node.id
+        })).join('');
+        if (bar._contextHtml !== html) {
+            bar.innerHTML = html;
+            bar._contextHtml = html;
+        }
+    }
+
+    renderAgentCanvasContextCard({ label, typeLabel, removeId = null }) {
+        return `
+            <section class="agent-message-prd-context agent-canvas-context${removeId !== null ? ' is-removable' : ''}" aria-label="画布上下文：${this.escapeHtml(typeLabel)}" title="${this.escapeHtml(label)}">
+                <span class="agent-message-prd-context__icon" aria-hidden="true">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 4v16M4 9h16"/></svg>
+                </span>
+                <span class="agent-message-prd-context__main"><span class="agent-message-prd-context__name">${this.escapeHtml(label)}</span></span>
+                ${typeLabel ? `<span class="agent-message-prd-context__type">${this.escapeHtml(typeLabel)}</span>` : ''}
+                ${removeId !== null ? `<button class="agent-active-prd-context__clear" type="button" data-agent-remove-canvas-context="${this.escapeHtml(removeId)}" aria-label="移除上下文：${this.escapeHtml(label)}">×</button>` : ''}
+            </section>`;
     }
 
     renderAgentPrdContext() {
@@ -14280,14 +14794,22 @@ class DemoShell {
         void this.executeSlashCommandById(selectedCommand.id);
     }
 
-    selectAgentSkill(skillId) {
+    async selectAgentSkill(skillId) {
         const skill = this.getAgentSkill(skillId);
         if (!skill) return;
+        if (!await this.openAgentWorkbenchForSkill(skill)) return;
         if (skill.id === 'create-new-page' && this.agentActiveSkill?.id !== skill.id) this.setNewPageTargetDevice('infinite-canvas', { syncPrompt: false });
         this.agentActiveSkill = skill;
         this.agentSkillMenuOpen = false;
         this.renderAgentWorkbench();
         this.agentInput?.focus();
+    }
+
+    openAgentWorkbenchForSkill(skill) {
+        if (skill.globalContext || skill.id === 'create-new-page' || this.currentTopView !== 'page') {
+            return this.openFreshAgentWorkbench(skill.label || skill.id);
+        }
+        return this.openPageAgentWorkbench();
     }
 
     clearActiveAgentSkill() {
@@ -14296,6 +14818,9 @@ class DemoShell {
     }
 
     renderAgentChrome() {
+        if (!this.agentWorkbenchOpen || !this.agentSessionDrawerOpen) this.closeAllAgentSessionMenus();
+        if (this.agentWorkbenchOpen && !document.hidden && !this.agentTimelineLoading) this.markAgentSessionStatusRead();
+        this.patchAgentSessionIndicator();
         const state = this.getAgentVisualState();
         if (state !== this.miniTerminalState) {
             this.miniTerminalState = state;
@@ -14312,6 +14837,12 @@ class DemoShell {
         const isGlobalSession = this.agentSessionScope === 'global' || ctx.globalContext || ctx.pageId === '__global__';
         this.agentWorkbench?.classList.toggle('is-global-session', !!isGlobalSession);
         this.agentWorkbenchToggle?.classList.toggle('is-open', this.agentWorkbenchOpen);
+        if (this.agentSessionDrawerToggle) {
+            const drawerLabel = this.agentSessionDrawerOpen ? '收起历史会话' : '展开历史会话';
+            this.agentSessionDrawerToggle.setAttribute('aria-expanded', String(Boolean(this.agentSessionDrawerOpen)));
+            this.agentSessionDrawerToggle.title = drawerLabel;
+            this.agentSessionDrawerToggle.setAttribute('aria-label', drawerLabel);
+        }
         if (this.agentWorkbenchToggle) {
             this.agentWorkbenchToggle.dataset.state = state;
             this.agentWorkbenchToggle.setAttribute('aria-expanded', String(this.agentWorkbenchOpen));
@@ -14337,7 +14868,8 @@ class DemoShell {
             this.agentRunTimer.textContent = this.formatAgentDuration();
         }
 
-        if (this.agentConfigModal) {
+        // Unified settings mounts this element as an inline provider editor and owns its visibility.
+        if (this.agentConfigModal && !this.unifiedSettings) {
             this.agentConfigModal.hidden = !this.agentConfigModalOpen;
         }
 
@@ -14362,6 +14894,7 @@ class DemoShell {
     }
 
     renderAgentControls() {
+        this.renderAgentCanvasContext();
         const active = Boolean(this.agentRunState.active);
         const answeringQuestion = Boolean(this.agentPendingQuestion);
         const configBusy = this.agentTestingConnection || this.agentFetchingModels;
@@ -14380,7 +14913,6 @@ class DemoShell {
             this.agentSdkOptionsFormatBtn,
             this.agentSdkOptionsResetBtn,
             this.agentSdkOptionsPresetBtn,
-            this.agentFetchModelsBtn,
             this.agentPresetDocsBtn,
             this.agentTestConnectionBtn,
             this.agentSaveProviderBtn,
@@ -14389,6 +14921,9 @@ class DemoShell {
             if (!el) return;
             el.disabled = active || configBusy;
         });
+
+        this.providerModelLibrary?.setDisabled(active || configBusy || Boolean(this._agentProviderSaving));
+        this.magpieClient?.library?.setDisabled(active || Boolean(this.magpieClient.savingModels));
 
         if (this.agentSkillMenuToggle) {
             this.agentSkillMenuToggle.disabled = active || configBusy || contextBlocked;
@@ -14453,30 +14988,6 @@ class DemoShell {
         ));
     }
 
-    toggleAgentReasoningMenu(open = !this.agentReasoningDropdownOpen, last = false) {
-        if (this.agentReasoningToggle.disabled) return;
-        this.closeAgentInlineDropdowns({ except: 'reasoning' });
-        if (open && this.agentSessionDrawerOpen && (window.innerWidth < 768 || this.agentWorkbench?.classList.contains('is-narrow'))) {
-            this.agentSessionDrawerOpen = false;
-            this.renderAgentChrome();
-        }
-        this.agentReasoningDropdownOpen = open;
-        this.renderAgentReasoning();
-        if (open) {
-            const items = this.agentReasoningDropdown.querySelectorAll('[data-reasoning-value]');
-            (last ? items[items.length - 1] : this.agentReasoningDropdown.querySelector('[aria-checked="true"]'))?.focus();
-        }
-    }
-
-    positionAgentReasoningMenu() {
-        const rect = this.agentReasoningToggle.getBoundingClientRect();
-        const width = Math.min(200, window.innerWidth - 24);
-        const left = Math.max(12, Math.min(rect.left, window.innerWidth - width - 12));
-        this.agentReasoningDropdown.style.width = `${width}px`;
-        this.agentReasoningDropdown.style.left = `${left - rect.left}px`;
-        this.agentReasoningDropdown.style.maxHeight = `${Math.max(120, Math.min(520, rect.top - 20))}px`;
-    }
-
     async setAgentReasoning(value) {
         const active = effectiveReasoningConfig(this);
         if (!active || !this.agentProviderPersistenceReady || this.agentRunState.active || this._agentReasoningSaving) return;
@@ -14485,10 +14996,8 @@ class DemoShell {
             await this.magpieClient.choose(binding.policy, binding.pinnedModelId, value); return;
         }
         if (!getReasoningCapability(active).options.some(option => option.value === value)) return;
-        this.closeAgentInlineDropdowns();
-        this.agentReasoningToggle.focus();
+        const menuOpen = this.agentModelDropdownOpen;
         if (getReasoningSelection(active).value === value) return;
-        if (value === getReasoningCapability(active).defaultValue) value = 'default';
         const previous = { ...(active.sdkOptions || {}) };
         active.sdkOptions = { ...previous };
         delete active.sdkOptions.planMode;
@@ -14514,44 +15023,25 @@ class DemoShell {
         } finally {
             this._agentReasoningSaving = false;
             this.renderAgentReasoning(); this.renderAgentControls();
+            if (menuOpen) this.agentModelDropdown.querySelector(`[data-reasoning-value="${getReasoningSelection(active).value}"]`)?.focus();
         }
     }
 
     renderAgentReasoning() {
-        if (!this.agentReasoningToggle) return;
-        const active = effectiveReasoningConfig(this);
-        const capability = getReasoningCapability(active || {});
-        const selection = getReasoningSelection(active || {});
-        const locked = !active || !this.agentProviderPersistenceReady || this.agentRunState.active || this._agentReasoningSaving || this._agentModelSwitching;
         if (this.agentModelToggle) this.agentModelToggle.disabled = Boolean(this._agentReasoningSaving || this._agentModelSwitching);
-        this.agentReasoningToggle.disabled = Boolean(locked);
+        const config = effectiveReasoningConfig(this) || {};
+        const capability = getReasoningCapability(config), selection = getReasoningSelection(config);
         const effectiveValue = selection.value === 'default' ? capability.defaultValue || 'default' : selection.value;
-        const effectiveSelection = capability.options.find(option => option.value === effectiveValue) || selection;
-        this.agentReasoningLabel.textContent = this._agentReasoningSaving ? '保存中' : effectiveSelection.label;
-        this.agentReasoningToggle.title = this.agentRunState.active ? '任务结束后可调整思考强度' : `思考强度：${effectiveSelection.label}${selection.value === 'default' ? '（模型默认）' : ''}`;
-        this.agentReasoningToggle.setAttribute('aria-label', `思考强度：${effectiveSelection.label}`);
-        this.agentReasoningToggle.classList.toggle('is-custom', selection.value !== 'default');
-        if (locked) this.agentReasoningDropdownOpen = false;
-        const open = Boolean(this.agentReasoningDropdownOpen);
-        this.agentReasoningToggle.setAttribute('aria-expanded', String(open));
-        this.agentReasoningDropdown.hidden = !open;
-        if (!open) return;
-        this.positionAgentReasoningMenu();
-        const key = JSON.stringify([active?.id, active?.model, selection.value, capability]);
-        // Status refresh must not replace focused menu items.
-        if (this.agentReasoningDropdown.dataset.renderKey === key) return;
-        this.agentReasoningDropdown.dataset.renderKey = key;
-        const check = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>';
-        const options = capability.defaultValue ? capability.options.filter(option => option.value !== 'default') : capability.options;
-        this.agentReasoningDropdown.innerHTML = options.map(option => `<button type="button" role="menuitemradio" tabindex="-1" aria-checked="${option.value === effectiveValue}" data-reasoning-value="${option.value}" class="agent-reasoning-option" title="${this.escapeHtml(option.value === 'default' ? capability.hint : option.description)}">
-            <span>${option.label}</span>${option.value === capability.defaultValue ? '<span class="agent-reasoning-default">默认</span>' : ''}<span class="agent-reasoning-check">${option.value === effectiveValue ? check : ''}</span>
-        </button>`).join('');
+        const summary = document.getElementById('agentModelEffort');
+        if (summary) summary.textContent = this._agentReasoningSaving ? '保存中' : capability.options.length > 1
+            ? (capability.options.find(option => option.value === effectiveValue) || selection).label : '';
+        if (this.agentModelDropdownOpen) this.renderModelDropdown();
     }
 
     renderPermissionLabel() {
         if (!this.agentPermissionLabel) return;
         const mode = this.getActivePermissionMode();
-        this.agentPermissionLabel.textContent = mode;
+        this.agentPermissionLabel.textContent = ({ default: '默认询问', acceptEdits: '自动修改', dontAsk: '仅低风险', bypassPermissions: '全部允许' })[mode] || '默认询问';
     }
 
     renderPermissionDropdown() {
@@ -14564,8 +15054,8 @@ class DemoShell {
         const modes = [
             { value: 'default', label: '默认询问', desc: '高危操作需授权' },
             { value: 'acceptEdits', label: '自动修改', desc: '修改自动授权' },
-            { value: 'dontAsk', label: '完全自动', desc: '无需询问运行' },
-            { value: 'bypassPermissions', label: '跳过权限', desc: '静默跳过验证' }
+            { value: 'dontAsk', label: '仅低风险', desc: '未经授权的高风险操作将被拒绝' },
+            { value: 'bypassPermissions', label: '全部允许', desc: '自动允许工具操作' }
         ];
         
         const items = modes.map((m) => {
@@ -14583,48 +15073,56 @@ class DemoShell {
     renderModelLabel() {
         if (!this.agentModelLabel) return;
         const view = this.agentModelView, active = this.getActiveProvider(), effective = view?.effectiveModel;
-        this.agentModelLabel.textContent = this._agentModelSwitching ? '切换中…' : effective?.name || effective?.modelId || (isMagpie(active) ? this.magpieClient?.state.defaultModel || 'Magpie' : active?.model || active?.label || '--');
+        this.agentModelLabel.textContent = this._agentModelSwitching ? '切换中…' : effective?.name || effective?.modelId || (isMagpie(active) ? active.pinnedModelId || this.magpieClient?.state.defaultModel || 'Magpie' : active?.model || active?.label || '--');
         if (this.agentModelToggle) {
-            const policy = view?.providerBinding?.policy;
-            this.agentModelToggle.title = [effective?.modelId, effective?.source === 'magpie' ? `Magpie（${policy === 'pinned' ? '本会话固定' : '跟随'}）` : active?.label,
+            this.agentModelToggle.title = [effective?.name || effective?.modelId || active?.model, effective?.source === 'magpie' ? 'Magpie' : active?.label,
                 view?.pendingModelChange ? `Magpie 已改为 ${view.pendingModelChange.modelId} · 下轮生效` : '',
                 view?.modelBindingError ? 'Magpie 不可用，请重新连接或选择其他服务商' : ''].filter(Boolean).join(' · ');
             this.agentModelToggle.disabled = Boolean(this._agentModelSwitching || this._agentReasoningSaving);
         }
+        if (this.unifiedSettings?.tab === 'models' && !this.unifiedSettings.root.hidden) this.unifiedSettings.connections?.render();
+    }
+
+    async refreshModelMenu() {
+        await this.magpieClient?.refresh(true);
+        if (this.agentModelDropdownOpen) this.renderModelDropdown();
+    }
+
+    positionModelMenu() {
+        const menu = this.agentModelDropdown, anchor = this.agentModelToggle.getBoundingClientRect();
+        const panel = this.agentWorkbench?.getBoundingClientRect();
+        const leftEdge = Math.max(12, (panel?.left || 0) + 12);
+        const rightEdge = Math.min(window.innerWidth - 12, (panel?.right || window.innerWidth) - 12);
+        const width = Math.min(288, rightEdge - leftEdge);
+        menu.style.width = `${width}px`;
+        menu.style.left = `${Math.max(leftEdge, Math.min(anchor.left, rightEdge - width)) - anchor.left}px`;
+        menu.style.maxHeight = `${Math.max(120, Math.min(520, anchor.top - 20))}px`;
     }
 
     renderModelDropdown() {
         if (!this.agentModelDropdown) return;
-        if (!this.agentModelDropdownOpen) {
-            this.agentModelDropdown.hidden = true;
-            return;
+        const open = Boolean(this.agentModelDropdownOpen);
+        if (open && this.agentSessionDrawerOpen && (window.innerWidth < 768 || this.agentWorkbench?.classList.contains('is-narrow'))) {
+            this.agentSessionDrawerOpen = false;
+            this.renderAgentChrome();
         }
-        if (this.magpieClient) {
-            this.agentModelDropdown.innerHTML = this.magpieClient.menu();
-            this.agentModelDropdown.setAttribute('role', 'menu');
-            this.agentModelDropdown.hidden = false; return;
+        this.agentModelToggle?.setAttribute('aria-expanded', String(open));
+        this.agentModelDropdown.hidden = !open;
+        if (!open) return;
+        this.agentModelDropdown.setAttribute('role', 'dialog');
+        this.agentModelDropdown.setAttribute('aria-label', '模型与思考强度');
+        const content = renderModelMenu(this);
+        if (content !== this.agentModelDropdown._content) {
+            const focused = this.agentModelDropdown.contains(document.activeElement) ? document.activeElement : null;
+            const focusData = focused ? { ...focused.dataset } : null;
+            const scroll = this.agentModelDropdown.querySelector('.agent-model-menu__list')?.scrollTop || 0;
+            this.agentModelDropdown.innerHTML = content;
+            this.agentModelDropdown._content = content;
+            const list = this.agentModelDropdown.querySelector('.agent-model-menu__list');
+            if (list) list.scrollTop = scroll;
+            if (focusData) [...this.agentModelDropdown.querySelectorAll('button')].find(button => JSON.stringify(button.dataset) === JSON.stringify(focusData))?.focus();
         }
-        const active = this.getActiveProvider();
-        const allProviders = this.agentProviderStore?.providers || [];
-        const items = allProviders.map((p) => {
-            const isActive = p.id === this.activeProviderId;
-            const modelDisplay = p.model || '';
-            return `<button class="agent-model-dropdown__item${isActive ? ' is-active' : ''}" data-provider-id="${this.escapeHtml(p.id)}" type="button">
-                <span class="agent-model-dropdown__item-name">${this.escapeHtml(p.label || p.id)}</span>
-                ${modelDisplay ? `<span class="agent-model-dropdown__item-model">${this.escapeHtml(modelDisplay)}</span>` : ''}
-            </button>`;
-        }).join('');
-
-        this.agentModelDropdown.innerHTML = items + `
-            <div class="agent-model-dropdown__divider"></div>
-            <button class="agent-model-dropdown__item agent-model-dropdown__item--settings" data-action="settings" type="button">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <circle cx="12" cy="12" r="3"></circle>
-                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.6 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 8.92 4.6H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9c.36.45.57 1 .6 1.58V11a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09c-.58.03-1.13.24-1.51.6z"></path>
-                </svg>
-                <span class="agent-model-dropdown__item-name">设置</span>
-            </button>`;
-        this.agentModelDropdown.hidden = false;
+        this.positionModelMenu();
     }
 
     renderActiveAgentSkill() {
@@ -14759,8 +15257,8 @@ class DemoShell {
             // Back button
             const isBackSelected = this.agentAutocompleteIndex === 0;
             html += `
-                <button type="button" class="agent-autocomplete-item ${isBackSelected ? 'is-selected' : ''}" data-autocomplete-back="true" style="border-bottom: 1px solid rgba(148, 163, 184, 0.08); margin-bottom: 4px; border-radius: 8px 8px 0 0;">
-                    <span style="color: #64748b; font-weight: 500;">← 返回页面列表</span>
+                <button type="button" class="agent-autocomplete-item agent-autocomplete-item--back ${isBackSelected ? 'is-selected' : ''}" data-autocomplete-back="true">
+                    <span>← 返回页面列表</span>
                     <span class="agent-autocomplete-item__meta">Esc</span>
                 </button>
             `;
@@ -14925,11 +15423,7 @@ class DemoShell {
 
     getFilteredAgentSessions() {
         const query = (this.agentSessionSearch || '').trim().toLowerCase();
-        const items = (this.agentSessionsList || []).filter((session) => {
-            if (session.archived) return false;
-            if (this.isEmptyAgentSessionListItem(session)) return false;
-            return true;
-        });
+        const items = (this.agentSessionsList || []).filter(session => !session.archived && session.hasHistory !== false);
         const filtered = !query ? items : items.filter((session) => {
             const haystacks = [
                 session.title,
@@ -14940,22 +15434,10 @@ class DemoShell {
             return haystacks.some((item) => item.includes(query));
         });
         return filtered.sort((left, right) => {
-            const leftTime = new Date(left.updatedAt || left.createdAt || 0).getTime();
-            const rightTime = new Date(right.updatedAt || right.createdAt || 0).getTime();
+            const leftTime = new Date((this.agentSessionSort === 'created' ? left.createdAt : left.updatedAt) || left.createdAt || 0).getTime();
+            const rightTime = new Date((this.agentSessionSort === 'created' ? right.createdAt : right.updatedAt) || right.createdAt || 0).getTime();
             return rightTime - leftTime;
         });
-    }
-
-    isEmptyAgentSessionListItem(session = {}) {
-        if (session.hasHistory !== false) return false;
-        const title = String(session.title || '').trim();
-        const summary = String(session.lastSummary || '').trim();
-        const genericTitle = !title || title === '新会话' || title === '新增页面';
-        const placeholderSummary = !summary
-            || summary === '尚未建立会话'
-            || summary === '已连接，等待新的任务。'
-            || summary === '已连接，等待新的任务';
-        return genericTitle && placeholderSummary;
     }
 
     groupAgentSessions(items) {
@@ -14966,7 +15448,7 @@ class DemoShell {
         };
         const now = new Date();
         items.forEach((session) => {
-            const updatedAt = new Date(session.updatedAt || session.createdAt || now.toISOString());
+            const updatedAt = new Date((this.agentSessionSort === 'created' ? session.createdAt : session.updatedAt) || session.createdAt || now.toISOString());
             const diffMs = now.getTime() - updatedAt.getTime();
             if (diffMs < 24 * 60 * 60 * 1000 && now.getDate() === updatedAt.getDate()) {
                 groups['今天'].push(session);
@@ -14987,47 +15469,111 @@ class DemoShell {
     }
 
     getAgentSessionMeta(session = {}) {
-        if (session.sessionScope === 'global') {
-            return '';
-        }
-        const pageId = String(session.pageId || '').trim() || 'unknown';
-        const version = String(session.version || '').trim() || 'v1';
-        return `${pageId} / ${version}`;
+        if (this.agentSessionGroupMode === 'page' || session.sessionScope === 'global') return '';
+        return String(session.pageId || '').trim();
+    }
+
+    getAgentSessionIndicator(session) {
+        return sessionIndicator(session, session.id === this.agentSessionId ? this.agentRunState : null, this.agentSessionReadStatuses?.[session.id], this.agentSessionStatusBaselineAt);
+    }
+
+    markAgentSessionStatusRead(sessionId = this.agentSessionId) {
+        if (!sessionId) return;
+        const session = this.agentSessionsList.find(session => session.id === sessionId) || { id: sessionId };
+        const run = sessionId === this.agentSessionId ? this.agentRunState : null;
+        const indicator = this.getAgentSessionIndicator(session);
+        if (!indicator || indicator.state === 'running') return;
+        this.agentSessionReadStatuses ??= {};
+        this.agentSessionReadStatuses[sessionId] = {
+            runId: run?.runId || session.runId || null,
+            status: run?.status && !['ready', 'disconnected'].includes(run.status) ? run.status : session.status,
+            seenAt: Date.now()
+        };
+        this.writeAgentStorage('read-statuses', this.agentSessionReadStatuses);
+    }
+
+    patchAgentSessionIndicator() {
+        if (!this.agentSessionId || !this.agentSessionList) return;
+        const row = this.agentSessionList.querySelector(`[data-agent-session-id="${CSS.escape(this.agentSessionId)}"]`)?.closest('.agent-session-item');
+        if (!row) return;
+        const session = this.agentSessionsList.find(session => session.id === this.agentSessionId) || { id: this.agentSessionId };
+        const indicator = this.getAgentSessionIndicator(session);
+        const existing = row.querySelector('.agent-session-item__status');
+        if (existing?.dataset.state === indicator?.state && existing?.title === indicator?.label) return;
+        existing?.remove();
+        if (indicator) row.querySelector('.agent-session-item__more')?.insertAdjacentHTML('beforebegin', this.renderAgentSessionIndicator(session));
+    }
+
+    renderAgentSessionIndicator(session) {
+        const indicator = this.getAgentSessionIndicator(session);
+        return indicator ? `<span class="agent-session-item__status" data-state="${indicator.state}" role="img" aria-label="${indicator.label}" title="${indicator.label}"><i></i></span>` : '';
     }
 
     renderAgentSessionList() {
         if (!this.agentSessionList) return;
+        document.querySelectorAll('[data-agent-session-group-mode]').forEach(button => {
+            button.setAttribute('aria-pressed', String(button.dataset.agentSessionGroupMode === this.agentSessionGroupMode));
+        });
+        document.querySelectorAll('[data-agent-session-sort]').forEach(button => {
+            button.setAttribute('aria-pressed', String(button.dataset.agentSessionSort === this.agentSessionSort));
+        });
         const items = this.getFilteredAgentSessions();
+        if (this.agentSessionMenu && !items.some(session => session.id === this.agentSessionMenu.sessionId)) this.closeAllAgentSessionMenus();
         if (!items.length) {
+            this._agentSessionListHtml = null;
             this.agentSessionList.innerHTML = this.agentSessionListLoading
                 ? '<div class="agent-session-list__status">正在加载历史对话…</div>'
-                : '<div class="agent-session-list__empty">还没有历史对话。点击“新建会话”，或者直接发送消息，Prota 会自动为你创建新会话。</div>';
+                : this.agentSessionSearch ? '<div class="agent-session-list__empty">没有找到相关对话</div>' : '<div class="agent-session-list__empty">发送第一条消息后，会话会显示在这里。</div>';
             return;
         }
-        const groupsHtml = this.groupAgentSessions(items).map(([label, sessions]) => `
-            <section class="agent-session-group">
-                <div class="agent-session-group__label">${this.escapeHtml(label)}</div>
+        const byPage = this.agentSessionGroupMode === 'page';
+        this.agentSessionGroupOpen ??= new Map();
+        if (byPage && this._agentSessionGroupActiveId !== this.agentSessionId) {
+            const active = items.find(session => session.id === this.agentSessionId);
+            if (active) this.agentSessionGroupOpen.set(sessionPageGroupKey(active), true);
+            this._agentSessionGroupActiveId = this.agentSessionId;
+        }
+        const groups = byPage
+            ? groupSessionsByPage(items, this.projects?.projects || [], this.agentSessionSort)
+            : this.groupAgentSessions(items);
+        const groupsHtml = groups.map(([label, sessions]) => {
+            const key = byPage ? sessionPageGroupKey(sessions[0]) : '';
+            const open = this.agentSessionGroupOpen.get(key) ?? sessions.some(session => session.id === this.agentSessionId);
+            return `
+            ${byPage ? `<details class="agent-session-group agent-session-group--page" data-session-page-group="${this.escapeHtml(key)}"${open ? ' open' : ''}>` : '<section class="agent-session-group">'}
+                ${byPage ? `<summary class="agent-session-group__toggle" title="${this.escapeHtml(label)}"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg><span class="agent-session-group__label">${this.escapeHtml(label)}</span></summary>` : `<div class="agent-session-group__label" title="${this.escapeHtml(label)}">${this.escapeHtml(label)}</div>`}
                 <div class="agent-session-group__items">
                     ${sessions.map((session) => `
                         <div class="agent-session-item${session.id === this.agentSessionId ? ' is-active' : ''}">
                             <button type="button" class="agent-session-item__main" data-agent-session-id="${this.escapeHtml(session.id)}">
                                 <div class="agent-session-item__title" title="${this.escapeHtml(session.title || '')}">${this.escapeHtml(this.getAgentSessionDisplayTitle(session))}</div>
-                                ${this.getAgentSessionMeta(session) ? `<div class="agent-session-item__meta" title="${this.escapeHtml(session.contextLabel || `${session.pageId} / ${session.version}`)}">${this.escapeHtml(this.getAgentSessionMeta(session))}</div>` : ''}
+                                ${this.getAgentSessionMeta(session) ? `<div class="agent-session-item__meta" title="${this.escapeHtml(this.getAgentSessionMeta(session))}">${this.escapeHtml(this.getAgentSessionMeta(session))}</div>` : ''}
                             </button>
-                            <button type="button" class="agent-session-item__more" data-agent-session-more="${this.escapeHtml(session.id)}">
+                            ${this.renderAgentSessionIndicator(session)}
+                            <button type="button" class="agent-session-item__more" data-agent-session-more="${this.escapeHtml(session.id)}" aria-label="更多会话操作" aria-haspopup="menu" aria-expanded="false" title="更多">
                                 <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="2"></circle><circle cx="12" cy="12" r="2"></circle><circle cx="12" cy="19" r="2"></circle></svg>
                             </button>
                         </div>
                     `).join('')}
                 </div>
-            </section>
-        `).join('');
+            ${byPage ? '</details>' : '</section>'}
+        `;
+        }).join('');
         const loadMoreHtml = this.agentSessionHasMore ? `
             <button type="button" class="agent-session-list__load-more" data-agent-session-load-more${this.agentSessionListLoading ? ' disabled' : ''}>
                 ${this.agentSessionListLoading ? '加载中…' : '加载更多'}
             </button>
         ` : '';
-        this.agentSessionList.innerHTML = `${groupsHtml}${loadMoreHtml}`;
+        const html = `${groupsHtml}${loadMoreHtml}`;
+        if (this._agentSessionListHtml !== html) {
+            this.agentSessionList.innerHTML = html;
+            this._agentSessionListHtml = html;
+        }
+        if (this.agentSessionMenu) {
+            const trigger = this.agentSessionList.querySelector(`[data-agent-session-more="${CSS.escape(this.agentSessionMenu.sessionId)}"]`);
+            trigger?.setAttribute('aria-expanded', 'true');
+            trigger?.closest('.agent-session-item')?.classList.add('is-menu-open');
+        }
     }
 
     renderAgentConnectionResult() {
@@ -16888,11 +17434,15 @@ class DemoShell {
         const visibleMessage = this.stripLegacyNewPageExecutionPrompt(descriptor.message);
         const parsed = this.parseAgentPrdContextMessage(visibleMessage, descriptor.prdContext);
         const contextCard = parsed.context ? this.renderAgentPrdContextCard(parsed.context) : '';
+        const canvasCard = (descriptor.context?.canvasSelection || []).map(node => this.renderAgentCanvasContextCard({
+            ...this.getAgentCanvasContextSummary([node]),
+            typeLabel: node.textSelection ? '选中文本' : ''
+        })).join('');
         const attachments = this.renderAgentMessageAttachments(descriptor.attachments);
         const messageBody = parsed.message
             ? `<div class="agent-user-message__text">${this.renderAgentRichText(parsed.message)}</div>`
             : '';
-        return `<div class="agent-user-message${contextCard ? ' has-prd-context' : ''}${attachments ? ' has-attachments' : ''}">${contextCard}${attachments}${messageBody}</div>`;
+        return `<div class="agent-user-message${contextCard || canvasCard ? ' has-prd-context' : ''}${attachments ? ' has-attachments' : ''}">${contextCard}${canvasCard}${attachments}${messageBody}</div>`;
     }
 
     renderAgentTimelineRow({ role, className, body, meta = '', extra = '', eventId = '' }) {
@@ -16923,7 +17473,7 @@ class DemoShell {
         }
 
         if (event.type === 'assistant_message') {
-            const suffix = payload.partial ? '<span style="color:#67e8f9;">正在生成…</span>' : '';
+            const suffix = payload.partial ? '<span class="agent-timeline__partial-hint">正在生成…</span>' : '';
             return this.renderAgentTimelineRow({
                 eventId: eid,
                 role: 'Assistant',
@@ -17407,17 +17957,9 @@ class DemoShell {
     async applyAgentModelChoice(model) {
         const nextModel = String(model || '').trim();
         if (!nextModel) return;
-        const active = this.getActiveProvider();
-        if (active) {
-            active.model = nextModel;
-            active.models = Array.from(new Set([...(active.models || []), nextModel])).filter(Boolean);
-        }
-        this.agentConfig = this.buildAgentConfigFromActiveProvider();
-        this.persistProviders();
-        this.syncAgentConfigForm();
-        await this.updateSdkAgentModel(nextModel);
-        this.showToast(`当前会话模型已切换为 ${nextModel}`);
-        this.renderAgentWorkbench();
+        const binding = this.agentModelView?.providerBinding;
+        const providerId = binding?.kind === 'magpie' ? MAGPIE_ID : binding?.providerId || this.activeProviderId;
+        return this.activateProvider(providerId, { model: nextModel, allowUnlisted: true });
     }
 
     async applyAgentProviderChoice(providerId) {
@@ -17544,6 +18086,7 @@ class DemoShell {
                 projectId: resolved?.project?.id || data.context.projectId || this.activeProjectId || 'readify',
                 pageId: resolved?.page?.id || data.context.pageId,
                 version: data.context.version,
+                canvasSelection: data.context.canvasSelection || [],
                 globalContext: false
             };
         } else {
@@ -17579,6 +18122,7 @@ class DemoShell {
         if (['run_finished', 'run_failed'].includes(eventName) && this.previewController?.state.runId === event.runId) {
             this.previewController.finish(eventName === 'run_failed' || ['interrupted', 'failed', 'cancelled'].includes(payload.status)).catch(error => console.debug('[preview]', error));
         }
+        if (eventName === 'run_finished' && this.trackingReview?.visible()) this.trackingReview.load();
         let timelineChange = null;
 
         if (this.miniTerminalContainer) {
@@ -17667,6 +18211,7 @@ class DemoShell {
                     projectId: resolved?.project?.id || payload.context.projectId || this.activeProjectId || 'readify',
                     pageId: resolved?.page?.id || payload.context.pageId,
                     version: payload.context.version,
+                    canvasSelection: payload.context.canvasSelection || [],
                     globalContext: false
                 };
             }
@@ -17708,6 +18253,7 @@ class DemoShell {
                     projectId: resolved?.project?.id || payload.context.projectId || this.activeProjectId || 'readify',
                     pageId: resolved?.page?.id || payload.context.pageId,
                     version: payload.context.version,
+                    canvasSelection: payload.context.canvasSelection || [],
                     globalContext: Boolean(payload.context.globalContext)
                 };
             }
@@ -17732,10 +18278,12 @@ class DemoShell {
                 lastError: null,
                 lastSummary: null
             };
-            this.refreshAgentSessionsSoon();
+            this.refreshAgentSessionsSoon({ afterPending: true });
         }
 
         if (eventName === 'run_finished') {
+            this.templatesData = null;
+            if (this.currentTopView === 'templates') void this.renderTemplatesHome();
             this.agentPendingApproval = null;
             this.agentPendingQuestion = null;
             this.agentActiveSkill = null;
@@ -17769,7 +18317,7 @@ class DemoShell {
                 stageMessage: payload.reason || '任务失败',
                 lastError: payload.reason || '任务失败'
             };
-            this.refreshAgentSessionsSoon();
+            this.refreshAgentSessionsSoon({ afterPending: true });
             this.cacheCurrentAgentSession();
         }
 
@@ -17925,6 +18473,10 @@ class DemoShell {
                 boundaryIndex = buffer.indexOf('\n\n');
             }
 
+            // Session subscriptions outlive a run on the server. Release the
+            // browser connection when the run has settled, including idle snapshots.
+            if (persistent && !this.agentRunState.active) { await reader.cancel(); return; }
+
             if (done) break;
         }
 
@@ -17962,17 +18514,34 @@ class DemoShell {
         }
     }
 
-    async createAgentSession({ switchTo = true, title = '', sessionScope = 'global', awaitRefresh = false } = {}) {
+    getNewSessionProviderConfig() {
+        const config = this.getAgentConfigDraft();
+        const mode = this.agentProviderStore?.defaultPermissionMode;
+        return mode ? { ...config, sdkOptions: { ...config.sdkOptions, permissionMode: mode } } : config;
+    }
+
+    async createAgentSession({ switchTo = true, title = '', sessionScope = 'global', context, awaitRefresh = false } = {}) {
         const data = await this.agentApi.createSession({
-            ...(sessionScope === 'global' ? this.getAgentGlobalContext() : this.getAgentContext()),
+            ...(context || (sessionScope === 'global' ? this.getAgentGlobalContext() : this.getAgentContext())),
             title,
             sessionScope,
-            providerConfig: this.getAgentConfigDraft()
+            createdOutsideProject: sessionScope === 'global' && this.currentTopView !== 'page',
+            providerConfig: this.getNewSessionProviderConfig()
         });
-        await this.loadAgentSessions();
+        const now = new Date().toISOString();
+        this.agentSessionsList = [{
+            ...data,
+            id: data.sessionId, title: data.title || title || '新会话',
+            sessionScope: data.sessionScope || sessionScope,
+            projectId: data.context?.projectId, pageId: data.context?.pageId, version: data.context?.version,
+            status: data.runState?.status || 'ready', hasHistory: false,
+            createdAt: now, updatedAt: now
+        }, ...this.agentSessionsList.filter(session => session.id !== data.sessionId)];
         if (switchTo) {
             await this.switchAgentSession(data.sessionId, { skipListReload: true, awaitRefresh });
         }
+        // Switching must not wait for unrelated history/search pagination.
+        this.loadAgentSessions().then(() => this.renderAgentSessionList()).catch(() => {});
         return data.sessionId;
     }
 
@@ -18016,13 +18585,14 @@ class DemoShell {
         return reusable?.id || null;
     }
 
-    async switchAgentSession(sessionId, { skipListReload = false, forceRefresh = false, awaitRefresh = false } = {}) {
+    async switchAgentSession(sessionId, { skipListReload = false, forceRefresh = false, awaitRefresh = false, sessionRecord = null } = {}) {
         if (!sessionId) return;
-        if (!forceRefresh && sessionId === this.agentSessionId && this.agentTimelineEvents.length) {
+        if (!forceRefresh && !this.agentTimelineLoading && sessionId === this.agentSessionId && this.agentTimelineEvents.length) {
             this.renderAgentWorkbench();
             return;
         }
-        if (sessionId !== this.agentSessionId) {
+        const changingSession = sessionId !== this.agentSessionId;
+        if (changingSession) {
             const previous = (this.agentSessionsList || []).find(session => session.id === this.agentSessionId);
             if (previous) {
                 const context = this._canvasRunScope || this.agentSessionContext || {};
@@ -18030,6 +18600,7 @@ class DemoShell {
             }
             this.notifyPreviewNavigation(); this.previewController = null;
         }
+        const draftSkill = changingSession ? this.switchAgentComposerDraft(sessionId) : this.agentActiveSkill;
         this.detachAgentSessionStream();
         if (this.agentEventStreamAbortController) {
             this.agentEventStreamAbortController.abort();
@@ -18039,7 +18610,7 @@ class DemoShell {
         this.agentModelView = null;
         this.agentAutoScroll = true; // Reset auto-scroll to true when switching sessions
         this.writeAgentStorage('session-id', sessionId);
-        const listSession = (this.agentSessionsList || []).find((session) => session.id === sessionId);
+        const listSession = sessionRecord || (this.agentSessionsList || []).find((session) => session.id === sessionId);
         const optimisticData = this.createAgentHistoryFromSessionListItem(listSession, sessionId);
         if (optimisticData) {
             this.hydrateAgentHistory(optimisticData);
@@ -18048,11 +18619,14 @@ class DemoShell {
             this.agentRunState = this.getDefaultAgentRunState();
             this.agentSessionContext = null;
             this.agentSessionScope = listSession?.sessionScope || 'page';
+            this.agentActiveSkill = null;
             this._needsFullTimelineRebuild = true;
         }
+        if (!this.agentRunState.active && draftSkill) this.agentActiveSkill = draftSkill;
         this.agentTimelineLoading = true;
         this.markAgentSessionListActive(sessionId);
         this.renderAgentChrome();
+        this.renderAgentPrdContext();
         this.updateAgentContextLabel();
         this.renderAgentControls();
         this._scheduleAgentTimelinePatch();
@@ -18069,6 +18643,24 @@ class DemoShell {
         if (awaitRefresh) {
             await refreshPromise;
         }
+    }
+
+    switchAgentComposerDraft(sessionId) {
+        this.agentComposerDrafts ||= new Map();
+        const message = this.agentInput?.value || '';
+        if (this.agentSessionId && (message || this.feedbackItems.length || this.agentPrdContext || this.agentAttachments.length || this.agentActiveSkill)) {
+            this.agentComposerDrafts.set(this.agentSessionId, {
+                message, feedback: this.feedbackItems, prd: this.agentPrdContext, attachments: this.agentAttachments,
+                skill: this.agentRunState.active ? null : this.agentActiveSkill
+            });
+        }
+        const draft = this.agentComposerDrafts.get(sessionId);
+        this.agentComposerDrafts.delete(sessionId);
+        if (this.agentInput) this.agentInput.value = draft?.message || '';
+        this.feedbackItems = draft?.feedback || [];
+        this.agentPrdContext = draft?.prd || null;
+        this.agentAttachments = draft?.attachments || [];
+        return draft?.skill || null;
     }
 
     markAgentSessionListActive(sessionId) {
@@ -18098,10 +18690,16 @@ class DemoShell {
                     globalContext: false
                 },
             sessionScope,
+            providerBinding: session.providerBinding, effectiveModel: session.effectiveModel,
+            pendingModelChange: session.pendingModelChange, modelBindingError: session.modelBindingError,
+            bindingRevision: session.bindingRevision,
+            runtimePreferences: { permissionMode: session.runtimePreferences?.permissionMode || session.providerConfig?.sdkOptions?.permissionMode || 'default' },
             providerConfig: session.providerConfig || this.agentSessionProviderConfig || this.getAgentConfigDraft(),
             runState: {
                 ...this.getDefaultAgentRunState(),
                 status: session.status || 'ready',
+                runId: session.runId || null,
+                finishedAt: session.finishedAt || null,
                 stageMessage: session.lastSummary || '正在加载历史会话…',
                 active: ['running', 'waiting_approval', 'waiting_user_answer'].includes(session.status)
             }
@@ -18119,8 +18717,11 @@ class DemoShell {
         }
         if (sessionId !== this.agentSessionId) return;
         this.agentTimelineLoading = false;
+        const draftSkill = this.agentRunState.active ? null : this.agentActiveSkill;
         this.hydrateAgentHistory(data);
+        if (!this.agentRunState.active && draftSkill) this.agentActiveSkill = draftSkill;
         await this.loadAgentCommands();
+        if (sessionId !== this.agentSessionId) return;
         this.renderAgentWorkbench();
         const isGlobalSession = data.sessionScope === 'global' || data.context?.globalContext || data.context?.pageId === '__global__';
         const targetPageId = isGlobalSession ? null : (data.context?.pageId || this.activePageId);
@@ -18178,26 +18779,53 @@ class DemoShell {
         await this.archiveAgentSessionById(this.agentSessionId);
     }
 
-    toggleAgentSessionMenu(moreButton) {
-        const item = moreButton.closest('.agent-session-item');
-        const existing = item?.querySelector('.agent-session-item__dropdown');
-        if (existing) {
-            existing.remove();
-            item?.classList.remove('is-menu-open');
-            return;
-        }
-        this.closeAllAgentSessionMenus();
+    toggleAgentSessionMenu(moreButton, { point = null, forceOpen = false } = {}) {
         const sessionId = moreButton.dataset.agentSessionMore || '';
+        const alreadyOpen = this.agentSessionMenu?.sessionId === sessionId;
+        this.closeAllAgentSessionMenus();
+        if (!sessionId || (alreadyOpen && !forceOpen)) return;
         const dropdown = document.createElement('div');
         dropdown.className = 'agent-session-item__dropdown';
-        dropdown.innerHTML = `<button type="button" class="agent-session-item__dropdown-item" data-agent-session-delete="${this.escapeHtml(sessionId)}">删除会话</button>`;
-        item?.appendChild(dropdown);
-        item?.classList.add('is-menu-open');
+        dropdown.setAttribute('role', 'menu');
+        dropdown.setAttribute('aria-label', '会话操作');
+        dropdown.innerHTML = `<button type="button" role="menuitem" class="agent-session-item__dropdown-item" data-agent-session-delete="${this.escapeHtml(sessionId)}">删除会话</button>`;
+        // Keep the menu outside the scrolling list and its frequently refreshed rows.
+        document.body.appendChild(dropdown);
+        const anchor = moreButton.getBoundingClientRect();
+        const bounds = dropdown.getBoundingClientRect();
+        const x = point?.x || anchor.right - bounds.width;
+        const y = point?.y || anchor.bottom + 4;
+        dropdown.style.left = `${Math.max(8, Math.min(x, window.innerWidth - bounds.width - 8))}px`;
+        dropdown.style.top = `${Math.max(8, Math.min(y, window.innerHeight - bounds.height - 8))}px`;
+        this.agentSessionMenu = { sessionId, dropdown, scrollTop: this.agentSessionList?.scrollTop };
+        moreButton.setAttribute('aria-expanded', 'true');
+        moreButton.closest('.agent-session-item')?.classList.add('is-menu-open');
+        dropdown.addEventListener('click', event => {
+            const action = event.target.closest('[data-agent-session-delete]');
+            if (!action) return;
+            event.stopPropagation();
+            this.closeAllAgentSessionMenus();
+            this.deleteAgentSessionById(sessionId).catch(error => {
+                console.error('Failed to delete session:', error);
+                this.showToast('删除会话失败，请稍后重试。', true);
+            });
+        });
+        dropdown.addEventListener('keydown', event => {
+            if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+                event.preventDefault();
+                dropdown.querySelector('[role="menuitem"]')?.focus();
+            } else if (event.key === 'Tab') this.closeAllAgentSessionMenus({ restoreFocus: true });
+        });
+        dropdown.querySelector('[role="menuitem"]')?.focus({ preventScroll: true });
     }
 
-    closeAllAgentSessionMenus() {
-        this.agentSessionList?.querySelectorAll('.agent-session-item__dropdown').forEach((el) => el.remove());
-        this.agentSessionList?.querySelectorAll('.agent-session-item.is-menu-open').forEach((el) => el.classList.remove('is-menu-open'));
+    closeAllAgentSessionMenus({ restoreFocus = false } = {}) {
+        const sessionId = this.agentSessionMenu?.sessionId;
+        this.agentSessionMenu?.dropdown.remove();
+        this.agentSessionMenu = null;
+        this.agentSessionList?.querySelectorAll('.agent-session-item.is-menu-open').forEach(item => item.classList.remove('is-menu-open'));
+        this.agentSessionList?.querySelectorAll('[data-agent-session-more][aria-expanded="true"]').forEach(button => button.setAttribute('aria-expanded', 'false'));
+        if (restoreFocus && sessionId) this.agentSessionList?.querySelector(`[data-agent-session-more="${CSS.escape(sessionId)}"]`)?.focus({ preventScroll: true });
     }
 
     async deleteAgentSessionById(sessionId) {
@@ -18235,25 +18863,19 @@ class DemoShell {
             }
         }
 
-        if (!this.agentSessionId) {
-            try {
-                await this.createAgentSession({ switchTo: true });
-            } catch (error) {
-                this.agentRunState = this.getDefaultAgentRunState();
-                this.renderAgentWorkbench();
-            }
-            return;
-        }
+        const sessionId = this.agentSessionId;
+        if (!sessionId) return;
 
-        const cached = this.getCachedAgentSessionHistory(this.agentSessionId);
+        const cached = this.getCachedAgentSessionHistory(sessionId);
         if (cached) {
             this.hydrateAgentHistory(cached);
             this.renderAgentWorkbench({ deferHeavy: !this.agentWorkbenchOpen });
         }
 
         try {
-            const data = await this.agentApi.getSessionHistory(this.agentSessionId);
-            this.cacheAgentSessionHistory(this.agentSessionId, data);
+            const data = await this.agentApi.getSessionHistory(sessionId);
+            this.cacheAgentSessionHistory(sessionId, data);
+            if (sessionId !== this.agentSessionId) return;
             this.hydrateAgentHistory(data);
             this.loadAgentSessions({ prewarm: false })
                 .then(() => {
@@ -18264,6 +18886,7 @@ class DemoShell {
                 this.attachAgentSessionStream();
             }
         } catch (error) {
+            if (sessionId !== this.agentSessionId) return;
             // Server unavailable — try local cache
             if (cached) {
                 // Offline fallback: can't reconnect, force inactive if hydrate left active=true
@@ -18304,15 +18927,9 @@ class DemoShell {
         return this.createAgentSession({ switchTo: true, sessionScope });
     }
 
-    getCurrentAgentSessionScope() {
-        if (this.agentSessionScope) return this.agentSessionScope;
-        if (this.agentSessionContext?.globalContext || this.agentSessionContext?.pageId === '__global__') return 'global';
-        return 'page';
-    }
-
     async ensureCurrentAgentSession() {
         if (this.agentSessionId) return this.agentSessionId;
-        return this.ensureAgentSession({ sessionScope: this.getCurrentAgentSessionScope() });
+        return this.ensureAgentSession({ sessionScope: this.currentTopView === 'page' ? 'page' : 'global' });
     }
 
     async detachAgentSessionStream() {
@@ -18389,16 +19006,6 @@ class DemoShell {
         }
     }
 
-    async updateSdkAgentModel(model) {
-        if (!model) return;
-        try {
-            const sessionId = await this.ensureCurrentAgentSession();
-            await this.agentApi.setModel(sessionId, model);
-        } catch (error) {
-            console.warn('Failed to call agent.setModel:', error);
-        }
-    }
-
     async updateSdkAgentProvider(providerConfig = this.getAgentConfigDraft()) {
         try {
             const sessionId = await this.ensureCurrentAgentSession();
@@ -18411,45 +19018,47 @@ class DemoShell {
     }
 
     getActivePermissionMode() {
-        if (this.agentModelView?.runtimePreferences?.permissionMode) return this.agentModelView.runtimePreferences.permissionMode;
-        const active = this.getActiveProvider();
-        return active?.sdkOptions?.permissionMode || this.agentConfig?.sdkOptions?.permissionMode || 'default';
+        if (this.agentSessionId) return this.agentModelView?.runtimePreferences?.permissionMode
+            || this.agentSessionProviderConfig?.sdkOptions?.permissionMode || 'default';
+        return this.agentProviderStore?.defaultPermissionMode || this.getActiveProvider()?.sdkOptions?.permissionMode || 'default';
     }
 
     async updateSdkPermissionMode(permissionMode) {
-        const mode = String(permissionMode || '').trim();
-        const allowed = new Set(['default', 'acceptEdits', 'dontAsk', 'bypassPermissions', 'plan']);
-        if (!allowed.has(mode)) {
-            this.showToast('权限模式可选：default / acceptEdits / dontAsk / bypassPermissions / plan', true);
-            return;
-        }
-        if (this.agentModelView?.providerBinding?.kind === 'magpie') {
-            try {
-                const sessionId = await this.ensureCurrentAgentSession();
-                await this.agentApi.setPermissionMode(sessionId, mode);
-                await this.magpieClient.refresh(); this.renderPermissionLabel();
-                this.showToast(`Agent 权限模式已切换为 ${mode}`);
-            } catch (error) { this.showToast(error.message || '权限模式切换失败', true); }
-            return;
-        }
-        const active = this.getActiveProvider();
-        if (active) {
-            active.sdkOptions = {
-                ...(active.sdkOptions || {}),
-                permissionMode: mode
-            };
-            this.agentConfig = this.buildAgentConfigFromActiveProvider();
-            this.persistProviders();
-            this.syncAgentConfigForm();
-        }
+        const mode = permissionMode === 'plan' ? 'default' : String(permissionMode || '').trim();
+        if (!this.agentProviderStore.normalizePermissionMode(mode) || this._agentPermissionSaving) return false;
+        this._agentPermissionSaving = true;
+        if (this.agentPermissionToggle) this.agentPermissionToggle.disabled = true;
         try {
             const sessionId = await this.ensureCurrentAgentSession();
-            await this.agentApi.setPermissionMode(sessionId, mode);
+            const result = await this.agentApi.setPermissionMode(sessionId, mode);
+            if (sessionId === this.agentSessionId) {
+                if (result.providerBinding) applyBindingView(this, result);
+                this.agentModelView = { ...this.agentModelView, runtimePreferences: { ...this.agentModelView?.runtimePreferences, permissionMode: result.permissionMode || mode } };
+                if (this.agentSessionProviderConfig) this.agentSessionProviderConfig.sdkOptions = { ...this.agentSessionProviderConfig.sdkOptions, permissionMode: mode };
+                this.renderPermissionLabel();
+            }
+            const listed = this.agentSessionsList?.find(session => session.id === sessionId);
+            if (listed) { listed.runtimePreferences = { ...listed.runtimePreferences, permissionMode: mode }; if (result.bindingRevision !== undefined) listed.bindingRevision = result.bindingRevision; }
+            const previous = this.agentProviderStore.defaultPermissionMode;
+            this.agentProviderStore.defaultPermissionMode = mode;
+            try {
+                await this.persistAgentProviderConfig();
+                this.agentProviderStore.persistIds();
+            } catch {
+                this.agentProviderStore.defaultPermissionMode = previous;
+                this.showToast('当前会话权限已更新，新会话默认权限保存失败，请重试。', true);
+                return false;
+            }
+            return true;
         } catch (error) {
-            console.warn('Failed to call agent.setPermissionMode:', error);
+            this.showToast(error.message || '权限切换失败，保留原设置。', true);
+            return false;
+        } finally {
+            this._agentPermissionSaving = false;
+            if (this.agentPermissionToggle) this.agentPermissionToggle.disabled = false;
+            this.renderPermissionLabel();
+            this.renderPermissionDropdown();
         }
-        this.renderPermissionLabel();
-        this.showToast(`Agent 权限模式已切换为 ${mode}`);
     }
 
     parseSlashCommand(rawInput) {
@@ -18489,7 +19098,7 @@ class DemoShell {
     }
 
     async executePiSessionCommand(command, args) {
-        await this.ensureAgentSession();
+        await this.ensureCurrentAgentSession();
         const call = (operation, payload) => this.agentApi.piSessionCommand(this.agentSessionId, operation, payload).then(data => data.result);
         let operation = command.id;
         let payload = {};
@@ -18634,8 +19243,11 @@ class DemoShell {
             this.agentInput.value = '';
             if (!args) {
                 const currentModel = this.agentModelView?.effectiveModel?.modelId || this.getAgentConfigDraft().model || '未指定';
-                const active = this.getActiveProvider();
-                const models = Array.from(new Set((active?.models || []).concat(this.getAgentPreset(active?.presetId)?.models || []))).filter(Boolean);
+                const binding = this.agentModelView?.providerBinding;
+                const providerId = binding?.kind === 'magpie' ? MAGPIE_ID : binding?.providerId;
+                const active = this.agentProviderStore.providers.find(provider => provider.id === providerId) || this.getActiveProvider();
+                const models = isMagpie(active) ? this.magpieClient?.models.map(model => model.id) || []
+                    : Array.from(new Set((active?.models || []).concat(this.getAgentPreset(active?.presetId)?.models || []))).filter(Boolean);
                 this.showAgentChoicePrompt({
                     choiceType: 'model',
                     title: '切换模型',
@@ -18702,12 +19314,9 @@ class DemoShell {
 
         if (command.kind === 'skill' && command.skillId) {
             const skill = this.getAgentSkill(command.skillId);
-            if (skill?.id === 'create-new-page') this.setNewPageTargetDevice('infinite-canvas', { syncPrompt: false });
-            this.agentActiveSkill = skill || null;
-            this.openAgentWorkbench();
-
-            const desiredSessionScope = skill?.globalContext ? 'global' : 'page';
-            await this.ensureAgentSession({ sessionScope: desiredSessionScope });
+            if (!skill || !await this.openAgentWorkbenchForSkill(skill)) return;
+            if (skill.id === 'create-new-page') this.setNewPageTargetDevice('infinite-canvas', { syncPrompt: false });
+            this.agentActiveSkill = skill;
 
             const skillMessage = args;
 
@@ -18741,7 +19350,7 @@ class DemoShell {
     }
 
     async submitAgentMessage() {
-        if (this._agentReasoningSaving) return;
+        if (this._agentReasoningSaving || this._agentEntrySessionResolving) return;
         const message = this.agentInput?.value.trim() || '';
         const contextState = this.getAgentContextDeletionState(this.agentSessionContext || this.getAgentContext(), this.agentActiveSkill);
         const attachmentPayloads = this.getAgentAttachmentPayloads();
@@ -18851,7 +19460,7 @@ class DemoShell {
             const header = [
                 `## 页面元素反馈`,
                 ``,
-                `页面: \`${this.activePageId}/${this.activeVersion}\``,
+                `页面: \`${this.agentSessionContext?.pageId || this.activePageId}/${this.agentSessionContext?.version || this.activeVersion}\``,
                 `共 ${this.feedbackItems.length} 个元素需要修改:`,
                 ``
             ].join('\n');
@@ -18901,6 +19510,9 @@ class DemoShell {
             return;
         }
         if (activeSkill) {
+            if (!steering && activeSkill.id === 'create-new-page' && this.newPageTemplateKind !== 'auto') {
+                this.setNewPageTemplateAuto({ syncPrompt: false });
+            }
             await this.startAgentRun('skill', {
                 skillId: activeSkill.id,
                 message: finalMessage,
@@ -18938,15 +19550,14 @@ class DemoShell {
             let runContext = globalRun ? this.getAgentGlobalContext() : this.getAgentContext();
             if (!globalRun && this.agentSessionContext) {
                 runContext = { ...this.agentSessionContext };
-                const canvas = this.canvasSelection;
-                if (canvas?.projectId === runContext.projectId && canvas?.pageId === runContext.pageId && canvas?.version === runContext.version) {
-                    runContext.canvasSelection = canvas.selected;
-                    runContext.canvasDirty = canvas.dirty;
-                }
             }
+            if (!globalRun) {
+                runContext.canvasSelection = structuredClone(this.getAgentCanvasContextSelection());
+            }
+
             if (!globalRun && runContext.projectId === this.activeProjectId && runContext.pageId === this.activePageId && runContext.version === this.activeVersion) {
                 const editor = this.mainIframe?.contentWindow?.protaCanvas;
-                editor?.setPreparing?.(true);
+                editor?.setPreparing?.(true, (runContext.canvasSelection || []).map(node => node.id));
                 if (editor?.isDirty() && !(await editor.save())) throw new Error('画布保存未完成，请先处理保存问题。');
                 if (editor) { runContext = { ...runContext, pageMode: 'infinite-canvas', canvasDirty: false }; this._canvasRunScope = JSON.parse(JSON.stringify(runContext)); }
             }
@@ -18958,12 +19569,13 @@ class DemoShell {
             const desiredSessionScope = globalRun ? 'global' : 'page';
             const sessionId = await this.ensureAgentSession({ sessionScope: desiredSessionScope });
             runSessionId = sessionId;
+            if (!globalRun) this.setAgentCanvasContextSelection(runContext, runContext.canvasSelection || []);
             const endpoint = ReadifyAgent.RunRoutes.pathFor(sessionId, kind, payload);
             const controller = new AbortController();
             runController = controller;
             this.agentEventStreamAbortController = controller;
 
-            const optimisticRun = this.addOptimisticAgentRun(kind, payload);
+            const optimisticRun = this.addOptimisticAgentRun(kind, payload, runContext);
             this.agentPendingApproval = null;
             this.agentPendingQuestion = null;
             this.agentRunState = {
@@ -19005,7 +19617,7 @@ class DemoShell {
                 stageMessage: message,
                 lastError: message
             };
-            this.showToast(message || 'Agent Gateway 不可用或配置无效，请检查 8081 服务与 Provider 配置', true);
+            this.showToast(message || 'Agent Gateway 不可用或配置无效，请检查 Agent 服务与 Provider 配置', true);
             this.renderAgentWorkbench();
         } finally {
             if (this.agentEventStreamAbortController === runController) this.agentEventStreamAbortController = null;
@@ -19222,14 +19834,16 @@ class DemoShell {
         const draft = this.getAgentConfigDraft({ source: 'selected' });
         const target = this.getSelectedProvider();
         if (!draft.baseURL || !draft.apiKey) {
-            this.showToast('请先填写 Base URL 和 API Key', true);
+            if (this.unifiedSettings && !this.unifiedSettings.root.hidden) {
+                const settings = this.unifiedSettings.connections;
+                if (!draft.baseURL) settings.advanced.open = true;
+                settings.showValidation('获取模型前，请填写接口地址和 API Key。', draft.baseURL ? '#agentApiKeyInput' : '#agentBaseUrlInput');
+            } else {
+                this.showToast('请先填写接口地址和 API Key', true);
+            }
             return;
         }
         this.agentFetchingModels = true;
-        if (this.agentFetchModelsBtn) {
-            this.agentFetchModelsBtn.disabled = true;
-            this.agentFetchModelsBtn.textContent = '拉取中…';
-        }
         this.renderAgentControls();
         try {
             const result = await this.agentApi.fetchModels(draft);
@@ -19240,23 +19854,19 @@ class DemoShell {
                 this.showToast('配置已切换，请在当前配置重新拉取模型');
                 return;
             }
-            const models = Array.isArray(result.models) ? result.models.filter(item => typeof item === 'string' && item.trim()) : [];
-            if (models.length) {
-                target.model = this.getAgentModelFormValue() || target.model || '';
-                target.models = [...new Set(models)];
-                this.unifiedSettings?.userTouched.add('models');
-                this.renderAgentModelPicker(target);
-                this.unifiedSettings?.refreshDirty();
+            const models = Array.isArray(result.models) ? [...new Set(result.models.filter(item => typeof item === 'string' && item.trim()))] : [];
+            if (models.length && this.unifiedSettings?.connections.editing && !this.unifiedSettings.root.hidden) {
+                this.unifiedSettings.setFeedback('');
+                this.unifiedSettings.connections.offerModels(models);
+            } else if (!models.length) {
+                this.showToast(result.message || '接口未返回模型。可手动添加模型 ID。');
             }
-            this.showToast(models.length ? `已从服务商更新 ${models.length} 个模型，保存后生效` : (result.message || '接口没有返回可用模型'));
         } catch (error) {
-            this.showToast(error instanceof Error ? error.message : String(error), true);
+            const message = error instanceof Error ? error.message : String(error);
+            if (this.unifiedSettings?.connections.editing) this.unifiedSettings.setFeedback(`获取模型失败。可重试或手动添加模型 ID。${message ? ` ${message}` : ''}`, true);
+            else this.showToast(message, true);
         } finally {
             this.agentFetchingModels = false;
-            if (this.agentFetchModelsBtn) {
-                this.agentFetchModelsBtn.disabled = false;
-                this.agentFetchModelsBtn.textContent = '拉取模型';
-            }
             this.renderAgentControls();
         }
     }

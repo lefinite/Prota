@@ -1,0 +1,280 @@
+{
+  "name": "Prota Agent Themes",
+  "version": "1.0.0",
+  "description": "Declarative color palettes and component style presets for the Prota Agent workbench. Does not affect Portal chrome, Settings chrome, or generated business demos.",
+  "defaultThemeId": "terminal-dark",
+  "styleOptions": {
+    "messageStyle": [
+      { "value": "theme", "label": "跟随主题" },
+      { "value": "flat", "label": "终端平铺" },
+      { "value": "bubble", "label": "对话气泡" },
+      { "value": "card", "label": "柔和卡片" }
+    ],
+    "composerStyle": [
+      { "value": "theme", "label": "跟随主题" },
+      { "value": "docked", "label": "停靠底栏" },
+      { "value": "floating", "label": "悬浮卡片" },
+      { "value": "minimal", "label": "极简描边" }
+    ],
+    "density": [
+      { "value": "theme", "label": "跟随主题" },
+      { "value": "compact", "label": "紧凑" },
+      { "value": "standard", "label": "标准" },
+      { "value": "comfortable", "label": "宽松" }
+    ]
+  },
+  "componentPresets": {
+    "terminal": {
+      "label": "终端",
+      "messageStyle": "flat",
+      "composerStyle": "docked",
+      "density": "compact"
+    },
+    "heroui": {
+      "label": "HeroUI",
+      "messageStyle": "bubble",
+      "composerStyle": "floating",
+      "density": "comfortable"
+    },
+    "editorial": {
+      "label": "阅读",
+      "messageStyle": "card",
+      "composerStyle": "floating",
+      "density": "comfortable"
+    },
+    "crisp": {
+      "label": "极简",
+      "messageStyle": "card",
+      "composerStyle": "minimal",
+      "density": "standard"
+    }
+  },
+  "themes": [
+    {
+      "id": "prota-light",
+      "name": "素白终端",
+      "appearance": "light",
+      "componentPreset": "terminal",
+      "atmosphere": "radial",
+      "palette": {
+        "bg": "#ffffff",
+        "bgSidebar": "#f6f8fb",
+        "bgElevated": "#ffffff",
+        "bgSubtle": "#f1f5f9",
+        "bgCode": "#f8fafc",
+        "text": "#1e293b",
+        "textStrong": "#0f172a",
+        "textMuted": "#526075",
+        "border": "#e2e8f0",
+        "borderStrong": "#cbd5e1",
+        "accent": "#0369a1",
+        "accentFg": "#ffffff",
+        "accentSecondary": "#0f766e",
+        "success": "#15803d",
+        "warning": "#b45309",
+        "danger": "#dc2626",
+        "info": "#6d28d9",
+        "wordmarkInk": "#11142b"
+      }
+    },
+    {
+      "id": "heroui-light",
+      "name": "HeroUI 浅白",
+      "appearance": "light",
+      "componentPreset": "heroui",
+      "atmosphere": "none",
+      "palette": {
+        "bg": "#ffffff",
+        "bgSidebar": "#f7f7f8",
+        "bgElevated": "#ffffff",
+        "bgSubtle": "#f4f4f5",
+        "bgCode": "#f7f7f8",
+        "text": "#27272a",
+        "textStrong": "#18181b",
+        "textMuted": "#63636e",
+        "border": "#e4e4e7",
+        "borderStrong": "#d4d4d8",
+        "accent": "#006fee",
+        "accentFg": "#ffffff",
+        "accentSecondary": "#18181b",
+        "success": "#127c44",
+        "warning": "#a15c07",
+        "danger": "#d11a42",
+        "info": "#6d28d9",
+        "wordmarkInk": "#18181b"
+      },
+      "components": {
+        "sendBg": "#18181b",
+        "sendHoverBg": "#27272a",
+        "sendFg": "#fafafa"
+      }
+    },
+    {
+      "id": "paper-warm",
+      "name": "暖纸阅读",
+      "appearance": "light",
+      "componentPreset": "editorial",
+      "atmosphere": "none",
+      "palette": {
+        "bg": "#faf8f5",
+        "bgSidebar": "#f3efe8",
+        "bgElevated": "#fffdf9",
+        "bgSubtle": "#eee9e0",
+        "bgCode": "#f4f0e8",
+        "text": "#2c2723",
+        "textStrong": "#1c1815",
+        "textMuted": "#696057",
+        "border": "#e5dfd5",
+        "borderStrong": "#d3cabd",
+        "accent": "#9a3412",
+        "accentFg": "#ffffff",
+        "accentSecondary": "#2d6a4f",
+        "success": "#2d6a4f",
+        "warning": "#9a5b13",
+        "danger": "#b91c1c",
+        "info": "#5b4b8a",
+        "wordmarkInk": "#1c1815"
+      }
+    },
+    {
+      "id": "mouve-light",
+      "name": "极简灰白",
+      "appearance": "light",
+      "componentPreset": "crisp",
+      "atmosphere": "none",
+      "palette": {
+        "bg": "#f6f6f7",
+        "bgSidebar": "#efeff1",
+        "bgElevated": "#fcfcfd",
+        "bgSubtle": "#ececef",
+        "bgCode": "#f1f1f4",
+        "text": "#27272b",
+        "textStrong": "#18181b",
+        "textMuted": "#5e5e68",
+        "border": "#dcdce0",
+        "borderStrong": "#c6c6ce",
+        "accent": "#232329",
+        "accentFg": "#fafafa",
+        "accentSecondary": "#2d7a78",
+        "success": "#26726b",
+        "warning": "#5a6318",
+        "danger": "#a83b2d",
+        "info": "#525266",
+        "wordmarkInk": "#18181b"
+      }
+    },
+    {
+      "id": "terminal-dark",
+      "name": "深空终端",
+      "appearance": "dark",
+      "componentPreset": "terminal",
+      "atmosphere": "radial",
+      "palette": {
+        "bg": "#070b16",
+        "bgSidebar": "#0a101e",
+        "bgElevated": "#0f172a",
+        "bgSubtle": "#162033",
+        "bgCode": "#050b16",
+        "text": "#e2e8f0",
+        "textStrong": "#f8fafc",
+        "textMuted": "#94a3b8",
+        "border": "#1e293b",
+        "borderStrong": "#334155",
+        "accent": "#38bdf8",
+        "accentFg": "#04131d",
+        "accentSecondary": "#2dd4bf",
+        "success": "#4ade80",
+        "warning": "#fbbf24",
+        "danger": "#fb7185",
+        "info": "#c084fc",
+        "wordmarkInk": "#f4f3ff"
+      }
+    },
+    {
+      "id": "heroui-dark",
+      "name": "HeroUI 暗黑",
+      "appearance": "dark",
+      "componentPreset": "heroui",
+      "atmosphere": "none",
+      "palette": {
+        "bg": "#09090b",
+        "bgSidebar": "#111114",
+        "bgElevated": "#18181b",
+        "bgSubtle": "#27272a",
+        "bgCode": "#121215",
+        "text": "#e4e4e7",
+        "textStrong": "#fafafa",
+        "textMuted": "#a1a1aa",
+        "border": "#27272a",
+        "borderStrong": "#3f3f46",
+        "accent": "#338ef7",
+        "accentFg": "#071321",
+        "accentSecondary": "#fafafa",
+        "success": "#45d483",
+        "warning": "#f5a524",
+        "danger": "#f8719d",
+        "info": "#ae7ede",
+        "wordmarkInk": "#fafafa"
+      },
+      "components": {
+        "sendBg": "#fafafa",
+        "sendHoverBg": "#e4e4e7",
+        "sendFg": "#18181b"
+      }
+    },
+    {
+      "id": "mouve-dark",
+      "name": "极简炭黑",
+      "appearance": "dark",
+      "componentPreset": "crisp",
+      "atmosphere": "none",
+      "palette": {
+        "bg": "#131316",
+        "bgSidebar": "#19191d",
+        "bgElevated": "#212126",
+        "bgSubtle": "#2b2b32",
+        "bgCode": "#18181c",
+        "text": "#e4e4e8",
+        "textStrong": "#fafafa",
+        "textMuted": "#a2a2ac",
+        "border": "#2e2e36",
+        "borderStrong": "#444450",
+        "accent": "#f4f4f6",
+        "accentFg": "#18181b",
+        "accentSecondary": "#76c7c0",
+        "success": "#6bc4bc",
+        "warning": "#b9c779",
+        "danger": "#e08272",
+        "info": "#b4b4c6",
+        "wordmarkInk": "#fafafa"
+      }
+    },
+    {
+      "id": "midnight-indigo",
+      "name": "静谧午夜",
+      "appearance": "dark",
+      "componentPreset": "editorial",
+      "atmosphere": "radial",
+      "palette": {
+        "bg": "#0d1017",
+        "bgSidebar": "#121621",
+        "bgElevated": "#171c2a",
+        "bgSubtle": "#20273b",
+        "bgCode": "#0a0d14",
+        "text": "#e2e8f4",
+        "textStrong": "#f8faff",
+        "textMuted": "#95a1bc",
+        "border": "#252d42",
+        "borderStrong": "#36415e",
+        "accent": "#818cf8",
+        "accentFg": "#0f1224",
+        "accentSecondary": "#34d399",
+        "success": "#34d399",
+        "warning": "#fbbf24",
+        "danger": "#fb7185",
+        "info": "#a78bfa",
+        "wordmarkInk": "#f4f3ff"
+      }
+    }
+  ]
+}

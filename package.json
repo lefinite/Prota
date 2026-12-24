@@ -5,6 +5,11 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "ui:tokens": "node tools/ui/generate-tokens.mjs",
+    "ui:tokens:check": "node tools/ui/generate-tokens.mjs --check",
+    "ui:lint": "node tools/ui/lint.mjs",
+    "ui:test": "node --test tests/product-ui-contract.test.mjs",
+    "ui:browser": "node tests/product-ui-smoke.browser.mjs",
     "pi:build": "node scripts/build-pi.mjs",
     "pi:verify": "node scripts/verify-pi.mjs",
     "pi:update": "node scripts/update-pi.mjs",
@@ -14,6 +19,8 @@
     "drawio:theme-check": "node tools/drawio/audit-theme.mjs",
     "mindmap:bundle": "esbuild portal/modules/mindmap/bundle-entry.js --bundle --format=esm --minify --outfile=portal/modules/mindmap/vendor/mindmap-react.bundle.mjs --log-level=warning",
     "public": "bash scripts/start-public.sh",
+    "dev:build:macos": "swiftc -O scripts/prota-host-macos.swift -o Protadev.app/Contents/MacOS/Prota && codesign --force --deep --sign - Protadev.app",
+    "app:build:macos": "node scripts/build-macos-app.mjs",
     "playwright:install": "npx playwright install chromium",
     "release:prepare": "python3 tools/public-release.py",
     "vercel": "node scripts/vercel-cli.mjs",
@@ -24,9 +31,14 @@
     "magpie:test": "node --test tests/magpie-*.test.mjs"
   },
   "dependencies": {
-    "playwright": "^1.60.0"
+    "@modelcontextprotocol/node": "2.1.2",
+    "@modelcontextprotocol/server": "2.4.0",
+    "pi-web-access": "0.48.0",
+    "playwright": "^1.60.0",
+    "zod": "4.3.6"
   },
   "devDependencies": {
+    "@modelcontextprotocol/client": "2.4.0",
     "@xiangfa/mindmap": "^0.6.5",
     "esbuild": "^0.28.1",
     "react": "^19.2.7",

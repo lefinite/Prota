@@ -1,0 +1,106 @@
+/* Model catalog and integration details inside Settings. */
+.unified-settings .provider-steps { display: none; }
+.unified-settings .provider-editor-heading { order: 0; display: flex; align-items: baseline; justify-content: space-between; }
+.unified-settings .provider-editor-heading h3 { margin: 0; font-size: 18px; line-height: 32px; font-weight: 600; letter-spacing: -.3px; }
+.unified-settings .provider-editor-heading > span { display: none; }
+.unified-settings .provider-list-item__label { font-size: 13px; }
+.unified-settings .provider-list-item__state:empty { display: none; }
+.unified-settings .provider-list-item__switch { display: none; }
+.unified-settings .provider-detail-panel__content { gap: 24px; }
+.unified-settings #agentModelLibrary { order: 2; }
+.unified-settings .provider-connection-settings { order: 1; border: 1px solid var(--us-line); border-radius: var(--pui-radius-control); padding: 0 16px; }
+.unified-settings .provider-connection-settings > summary,
+.unified-settings .magpie-connection > summary { display: flex; align-items: center; gap: 12px; min-height: 54px; list-style: none; font-size: 13px; font-weight: 500; color: var(--pui-color-text); cursor: pointer; }
+.unified-settings :is(.provider-connection-settings,.magpie-connection) > summary::-webkit-details-marker { display: none; }
+.unified-settings .provider-connection-settings > summary > span:nth-child(2) { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 400; color: var(--pui-color-muted); }
+.unified-settings :is(.provider-connection-settings,.magpie-connection) > summary > svg { width: 16px; height: 16px; flex-shrink: 0; stroke: var(--pui-color-muted); stroke-width: 1.5; }
+.unified-settings :is(.provider-connection-settings,.magpie-connection)[open] > summary > svg { transform: rotate(90deg); }
+.unified-settings .provider-connection-settings .provider-config-grid { padding: 10px 0 22px; }
+.unified-settings #agentProviderPresetValue { text-transform: none; letter-spacing: 0; }
+
+.model-library { min-width: 0; color: var(--pui-color-text); }
+.unified-settings .model-library__heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 12px; }
+.unified-settings .model-library__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.unified-settings .model-library__actions > button { height: 32px; min-height: 32px; padding: 0 10px; font-size: 12px; }
+.unified-settings .model-library__actions:not(:has(> button:not([hidden]))) { display: none; }
+.unified-settings .model-library h4 { display: flex; align-items: center; gap: 10px; margin: 0; font: inherit; font-size: 14px; font-weight: 600; line-height: 22px; }
+.unified-settings .model-library h4 span { color: var(--pui-color-muted); font-size: 12px; font-weight: 400; font-variant-numeric: tabular-nums; }
+.unified-settings .model-library button { font-family: inherit; cursor: pointer; }
+.model-library svg { width: 16px; height: 16px; flex-shrink: 0; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.unified-settings :is(.model-library__catalog,.model-library__candidates) { max-height: min(40vh, 300px); overflow: auto; overscroll-behavior: contain; padding: 3px; margin: -3px; }
+.unified-settings :is(.model-library__catalog,.model-library__candidates) button:focus-visible { outline-offset: 1px; }
+.unified-settings .model-library__row { display: flex; gap: 8px; align-items: center; min-height: 44px; padding: 4px 6px; border: 1px solid var(--pui-color-border); border-radius: var(--pui-radius-control); background: var(--pui-color-surface); }
+.unified-settings .model-library__row + .model-library__row { margin-top: 6px; }
+.unified-settings .model-library__row.is-drop-target { border-color: var(--pui-color-brand); background: var(--pui-color-brand-soft); }
+.unified-settings .model-library__row > .us-secondary,
+.unified-settings .model-library__candidate > .us-secondary { min-height: 32px; height: 32px; padding: 0 10px; font-size: 12px; }
+.unified-settings .model-library__icon { display: grid; place-items: center; flex: 0 0 32px; height: 32px; border: 0; border-radius: var(--pui-radius-control); background: transparent; color: var(--pui-color-muted); }
+.unified-settings .model-library__grip[draggable=true] { cursor: grab; }
+.unified-settings .model-library__grip[draggable=true]:active { cursor: grabbing; }
+.unified-settings .model-library__icon:hover:not(:disabled) { background: var(--pui-color-workspace); }
+.unified-settings .model-library__remove:hover:not(:disabled) { color: var(--pui-color-danger); background: var(--pui-color-danger-soft); }
+.unified-settings .model-library__candidate { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 6px 4px; border-bottom: 1px solid var(--pui-color-border); }
+.unified-settings .model-library__picker > .us-link + .us-link { margin-left: 12px; }
+.unified-settings .model-library__options { margin-top: 12px; padding: 12px; border: 1px solid var(--pui-color-border); border-radius: var(--pui-radius-control); background: var(--pui-color-surface); }
+.unified-settings .model-library__options-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+.unified-settings .model-library__options-heading h4 { min-width: 0; overflow-wrap: anywhere; }
+.unified-settings .model-library__options-heading button { flex-shrink: 0; }
+.unified-settings .model-library__options-fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
+.unified-settings .model-library__facts { display: flex; flex-wrap: wrap; gap: 8px 24px; font-size: 13px; }
+.unified-settings .model-library__facts dt { color: var(--pui-color-muted); font-size: 12px; }
+.unified-settings .model-library__facts dd { margin: 0; }
+.unified-settings .model-library__order { display: flex; gap: 8px; margin-top: 12px; }
+.unified-settings .model-library__name { flex: 1; min-width: 0; display: grid; gap: 2px; text-transform: none; letter-spacing: 0; text-align: left; }
+.unified-settings .model-library__name > span { font-size: 13px; line-height: 21px; font-weight: 400; color: var(--pui-color-text); overflow-wrap: anywhere; text-transform: none; letter-spacing: 0; }
+.unified-settings .model-library__name small { line-height: 17px; font-family: inherit; font-size: 12px; color: var(--pui-color-muted); font-weight: 400; overflow-wrap: anywhere; text-transform: none; letter-spacing: 0; }
+.unified-settings .model-library__search { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 40px; margin-bottom: 12px; padding: 4px 12px; border: 1px solid var(--pui-color-border); border-radius: var(--pui-radius-control); color: var(--pui-color-muted); }
+.unified-settings .model-library__search input { min-width: 0; width: 100%; height: 32px; padding: 0; border: 0; background: transparent; font: inherit; font-size: 13px; color: var(--pui-color-text); outline: none; box-shadow: none; }
+.unified-settings .model-library__search:focus-within { color: var(--pui-color-primary); }
+.unified-settings .model-library__empty { padding: 20px 12px; color: var(--pui-color-muted); font-size: 12px; line-height: 20px; }
+.unified-settings .model-library__manual { margin-top: 10px; }
+.unified-settings .model-library__manual summary { display: inline-block; list-style: none; cursor: pointer; font-size: 12px; color: var(--pui-color-muted); padding: 6px 0; min-height: 32px; }
+.unified-settings .model-library__manual summary::-webkit-details-marker { display: none; }
+.unified-settings .model-library__custom { display: flex; gap: 8px; padding: 8px 12px; margin-top: 8px; border: 1px solid var(--pui-color-border); border-radius: 7px; }
+.unified-settings .model-library__custom input { flex: 1; min-width: 0; height: 32px; padding: 0; border: 0; box-shadow: none; background: transparent; font: inherit; font-size: 12px; color: var(--pui-color-text); }
+.unified-settings .model-library__custom button { border: 0; background: transparent; color: var(--pui-color-primary); font-size: 12px; padding: 0 6px; }
+.unified-settings .model-library__feedback { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+.unified-settings .magpie-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.unified-settings .magpie-identity { display: flex; align-items: center; gap: 12px; }
+.unified-settings .magpie-mark { display: grid; place-items: center; flex-shrink: 0; width: 36px; height: 36px; border: 1px solid var(--pui-color-border); border-radius: var(--pui-radius-control); background: var(--pui-color-workspace); color: var(--pui-color-muted); }
+.magpie-mark svg { width: 25px; height: 25px; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.unified-settings .magpie-identity h3 { margin: 0; font-size: 18px; line-height: 26px; font-weight: 600; letter-spacing: -.4px; }
+.unified-settings .magpie-status { display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; background: var(--pui-color-workspace); color: var(--pui-color-muted); border-radius: 6px; font-size: 12px; line-height: 20px; white-space: nowrap; }
+.magpie-status i { display: block; width: 5px; height: 5px; background: currentColor; border-radius: 50%; }
+.unified-settings .magpie-status.is-connected { background: var(--pui-color-workspace); color: var(--pui-color-success); }
+.unified-settings .magpie-disconnected { padding: 18px; border: 1px solid var(--pui-color-border); border-radius: 9px; background: var(--pui-color-workspace); }
+.unified-settings .magpie-disconnected h4 { margin: 0; font-size: 14px; font-weight: 500; }
+.unified-settings .magpie-disconnected p { margin: 8px 0 0; font-size: 12px; line-height: 1.8; color: var(--pui-color-muted); }
+.unified-settings .magpie-install { display: flex; align-items: center; gap: 12px; margin-top: 14px; }
+.unified-settings .magpie-install code { flex: 1; min-width: 0; overflow-wrap: anywhere; font: 12px/1.7 ui-monospace, monospace; color: var(--pui-color-text); }
+.unified-settings .magpie-install button { min-height: 32px; padding: 5px 9px; flex-shrink: 0; border: 1px solid var(--pui-color-border); border-radius: 6px; color: var(--pui-color-muted); font: inherit; font-size: 12px; background: var(--pui-color-surface); cursor: pointer; }
+.unified-settings .magpie-connection { border-top: 1px solid var(--us-line); }
+.unified-settings :is(.magpie-connection,.provider-connection-settings) > summary { justify-content: space-between; min-height: 40px; gap: 8px; }
+.unified-settings .provider-connection-settings > summary > span:first-child { flex-shrink: 0; }
+.unified-settings .magpie-connection dl { display: grid; grid-template-columns: 60px minmax(0, 1fr); gap: 12px; margin: 6px 0 0; padding: 0 0 10px; font-size: 12px; }
+.unified-settings .magpie-connection dt { color: var(--pui-color-muted); }
+.unified-settings .magpie-connection dd { margin: 0; color: var(--pui-color-text); overflow-wrap: anywhere; }
+@media (hover: hover) and (pointer: fine) {
+    .unified-settings .model-library__manual summary:hover { color: var(--pui-color-primary); }
+}
+@media (max-width: 680px) {
+    .unified-settings .model-library__heading { gap: 8px; }
+    .unified-settings .model-library__options-fields { grid-template-columns: minmax(0,1fr); }
+    .unified-settings .magpie-header { gap: 8px; }
+    .unified-settings .magpie-identity { gap: 8px; }
+    .unified-settings .magpie-install { align-items: flex-start; flex-direction: column; }
+}
+
+.unified-settings .provider-detail-panel__content.is-creating #providerConnectionSettings { order: 1; border-top: 0; }
+.unified-settings .provider-detail-panel__content.is-creating #agentModelLibrary { order: 2; }
+
+.unified-settings .model-library__search input:focus-visible { outline: none; }
+.unified-settings .model-library__search:has(input:focus-visible) { box-shadow: inset 0 -1px var(--pui-color-border); }
+
+.unified-settings .model-library__feedback { overflow-wrap: anywhere; }
+.unified-settings .magpie-binding-error { margin: 0; padding: 10px 12px; border-radius: 7px; background: var(--pui-color-danger-soft); color: var(--pui-color-danger); font-size: 12px; line-height: 1.7; }

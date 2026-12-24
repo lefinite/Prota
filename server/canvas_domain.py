@@ -6,6 +6,11 @@ import math
 import re
 
 TYPES = {'group', 'board', 'text', 'note', 'rect', 'ellipse', 'image'}
+# Keep verbatim with canvas-domain.js FLOW_SHAPES and flow-shapes.js KINDS.
+FLOW_SHAPES = ('terminator', 'process', 'decision', 'subprocess', 'connector', 'document', 'rounded-rect', 'database',
+               'hexagon-notched', 'hexagon-arrow', 'parallelogram', 'speech-bubble', 'triangle-right', 'triangle',
+               'trapezoid', 'star', 'hexagon', 'pentagon', 'octagon', 'arrow-right', 'arrow-both', 'cloud', 'callout',
+               'brace', 'cross')
 
 
 def identity(value):
@@ -14,6 +19,47 @@ def identity(value):
 
 def number(value, low, high):
     return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) and low <= value <= high
+
+
+def validate_pinned_state(p):
+    def fail():
+        raise ValueError('画板固定状态无效')
+    if not isinstance(p, dict) or p.get('version') != 1 or isinstance(p.get('version'), bool) or not number(p.get('adapterVersion'), 1, 2**53 - 1) or int(p['adapterVersion']) != p['adapterVersion'] or not isinstance(p.get('route'), str) or len(p['route']) > 2048 or 'data' not in p:
+        fail()
+    path = re.split(r'[?#]', p['route'])[0]
+    if not path or any(not re.fullmatch(r'[a-zA-Z0-9_.-]+', s) or s in ('.', '..') for s in path.split('/')):
+        fail()
+    ui = p.get('ui')
+    if not isinstance(ui, dict) or not isinstance(ui.get('controls'), list) or not isinstance(ui.get('scroll'), list) or not number(ui.get('x'), -1e7, 1e7) or not number(ui.get('y'), -1e7, 1e7):
+        fail()
+    def selector(s):
+        return isinstance(s, str) and 0 < len(s) <= 4096
+    for c in ui['controls']:
+        if not isinstance(c, dict) or not selector(c.get('selector')) or not isinstance(c.get('type'), str) or c.get('tag') not in ('input', 'textarea', 'select', 'details') or c['type'] in ('password', 'file', 'hidden'):
+            fail()
+        if c['tag'] == 'details':
+            if not isinstance(c.get('open'), bool): fail()
+        elif c['tag'] == 'select':
+            if not isinstance(c.get('selected'), list) or any(not isinstance(v, bool) for v in c['selected']): fail()
+        elif not isinstance(c.get('value'), str) or not isinstance(c.get('checked'), bool): fail()
+    for s in ui['scroll']:
+        if not isinstance(s, dict) or not selector(s.get('selector')) or not number(s.get('x'), -1e7, 1e7) or not number(s.get('y'), -1e7, 1e7): fail()
+    def data(v, depth=0):
+        if depth > 40: fail()
+        if v is None or isinstance(v, (str, bool)): return
+        if isinstance(v, (int, float)):
+            if not math.isfinite(v): fail()
+            return
+        if isinstance(v, list):
+            for item in v: data(item, depth + 1)
+        elif isinstance(v, dict):
+            for key, value in v.items():
+                if key in ('__proto__', 'constructor', 'prototype'): fail()
+                data(value, depth + 1)
+        else: fail()
+    data(p)
+    # Match JS's UTF-16 length, including non-BMP text.
+    if len(json.dumps(p, ensure_ascii=False, separators=(',', ':')).encode('utf-16-le')) // 2 > 262144: fail()
 
 
 def validate_document(state):
@@ -40,6 +86,16 @@ def validate_document(state):
         for key in ('text', 'name', 'src', 'color'):
             if key in node and not isinstance(node[key], str):
                 raise ValueError('对象属性无效')
+        if 'flowShape' in node and (node['type'] != 'rect' or not isinstance(node['flowShape'], str) or node['flowShape'] not in FLOW_SHAPES):
+            raise ValueError('流程图形状无效')
+        if 'strokeColor' in node and (not isinstance(node['strokeColor'], str) or not re.fullmatch(r'#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})', node['strokeColor'])):
+            raise ValueError('描边颜色无效')
+        if 'strokeWidth' in node and not number(node['strokeWidth'], .5, 10):
+            raise ValueError('描边宽度无效')
+        if 'pinnedState' in node:
+            if node['type'] != 'board':
+                raise ValueError('仅画板支持固定状态')
+            validate_pinned_state(node['pinnedState'])
         src = node.get('src', '')
         if node['type'] == 'board' and src and not re.fullmatch(r'boards/[a-zA-Z0-9_-]+/index\.html', src):
             raise ValueError('画板只能引用本版本 boards 目录')
@@ -48,7 +104,7 @@ def validate_document(state):
         clone_from = node.get('cloneFrom')
         if 'cloneFrom' in node and (node['type'] != 'board' or not isinstance(clone_from, str) or not re.fullmatch(r'boards/[a-zA-Z0-9_-]+/index\.html', clone_from)):
             raise ValueError('复制画板来源无效')
-        for key, low, high in [('opacity', 0, 1), ('radius', 0, 1000), ('fontSize', 8, 400), ('fontWeight', 100, 900), ('padding', 0, 10000)]:
+        for key, low, high in [('fillOpacity', 0, 1), ('strokeOpacity', 0, 1), ('textOpacity', 0, 1), ('opacity', 0, 1), ('radius', 0, 1000), ('fontSize', 8, 400), ('fontWeight', 100, 900), ('padding', 0, 10000)]:
             if key in node and not number(node[key], low, high):
                 raise ValueError('样式属性无效')
         if 'textAlign' in node and node['textAlign'] not in ('left', 'center', 'right', 'justify'):
@@ -82,6 +138,8 @@ def validate_document(state):
                 raise ValueError('连线文案最多 200 字')
             if 'kind' in edge and edge['kind'] not in ('main', 'secondary', 'exception'):
                 raise ValueError('连线类型无效')
+            if 'color' in edge and (not isinstance(edge['color'], str) or not re.fullmatch(r'#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})', edge['color'])):
+                raise ValueError('连线颜色无效')
             for key in ('fromPort', 'toPort'):
                 if key in edge and edge[key] not in ('auto', 'left', 'right', 'top', 'bottom'):
                     raise ValueError('连线连接位置无效')
@@ -98,6 +156,8 @@ def validate_document(state):
                         or any(not isinstance(p, dict) or not number(p.get('x'), -1e7, 1e7) or not number(p.get('y'), -1e7, 1e7) for p in route)
                         or any(p['x'] != q['x'] and p['y'] != q['y'] for p, q in zip(route, route[1:]))):
                     raise ValueError('连线折点无效')
+            if 'strokeWidth' in edge and not number(edge['strokeWidth'], 0.5, 10):
+                raise ValueError('连线宽度无效')
             if 'fontSize' in edge and not number(edge['fontSize'], 8, 64):
                 raise ValueError('连线字号无效')
             ids.add(edge['id'])
